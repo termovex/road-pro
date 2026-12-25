@@ -33,6 +33,14 @@ jobs:
           if 'android.permission.RECORD_AUDIO' not in s:
               s = s.replace(marker, permissions + '\n    ' + marker, 1)
           s = s.replace('android:label="road_pro"', 'android:label="ROAD PRO"')
+          tts_queries = '''    <queries>
+                  <intent>
+                      <action android:name="android.intent.action.TTS_SERVICE" />
+                  </intent>
+              </queries>
+          '''
+          if 'android.intent.action.TTS_SERVICE' not in s:
+              s = s.replace(marker, tts_queries + '\n    ' + marker, 1)
           p.write_text(s)
           PY
       - run: flutter pub get
