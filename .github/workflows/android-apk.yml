@@ -1,5 +1,4 @@
-
-name: Android APK
+name: ROAD PRO Android APK
 
 'on':
   push:
@@ -14,7 +13,6 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -28,6 +26,24 @@ jobs:
       - name: Create Android project files
         run: flutter create --platforms=android .
 
+      - name: Configure Android permissions and app label
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('android/app/src/main/AndroidManifest.xml')
+          s = p.read_text()
+          marker = '<application'
+          permissions = '''    <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+          '''
+          if 'android.permission.RECORD_AUDIO' not in s:
+              s = s.replace(marker, permissions + '\\n    ' + marker, 1)
+          s = s.replace('android:label="road_pro"', 'android:label="ROAD PRO"')
+          p.write_text(s)
+          PY
+
       - name: Get dependencies
         run: flutter pub get
 
@@ -37,7 +53,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: dost-telsiz-release-apk
+          name: road-pro-release-apk
           path: build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           retention-days: 14
