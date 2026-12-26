@@ -20,3 +20,11 @@ APK'yı mevcut uygulamanın üzerine kurmak için aynı applicationId ve aynı i
 
 ## Test sınırları
 Bu hâlâ test sürümüdür. Çağrı uyarısı yalnızca uygulama açıkken ve iki sürücü aynı LiveKit grubuna bağlıyken çalışır. Üretim için güvenli backend, sunucu tarafı üyelik doğrulaması ve uçtan uca şifreleme henüz tamamlanmış değildir.
+
+## 0.5.9 – Canlı Trafik ve Acil Durum
+- Yeni CANLI TRAFİK sekmesi eklendi.
+- İBB trafik bilgilendirme, KGM kapalı yollar ve yol çalışması sayfalarına bağlantılar eklendi.
+- 112 acil arama kısayolu eklendi.
+- Yalnızca herkese açık ve yayıncısı tarafından dinlenmesine izin verilmiş HTTPS internet ses yayınlarını URL girerek dinleme alanı eklendi.
+- Özel/kapalı kolluk ve ambulans haberleşmesini dinleme veya çözme özelliği eklenmedi.
+- Bu sürüm resmî trafik kaynaklarını harita içine canlı veri olarak aktarmamaktadır; ilgili resmî sayfaları açar.
