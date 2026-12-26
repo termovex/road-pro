@@ -1,0 +1,47 @@
+name: ROAD PRO iPhone Build
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      BYPASS_PERMISSION_LOCATION_ALWAYS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Check toolchain
+        run: |
+          flutter --version
+          xcodebuild -version
+          pod --version
+      - name: Create and configure iOS platform without replacing app
+        run: |
+          bash scripts/prepare_ios.sh
+          git diff --exit-code -- lib assets test pubspec.yaml
+      - name: Fetch dependencies
+        run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test test/drive_route_test.dart
+      - name: Compile iPhone app without signing
+        run: flutter build ios --release --no-codesign
+      - name: Package unsigned IPA for personal device signing
+        shell: bash
+        run: |
+          test -d build/ios/iphoneos/Runner.app
+          staging="$(mktemp -d "$RUNNER_TEMP/roadpro-ipa.XXXXXX")"
+          mkdir -p "$staging/Payload"
+          ditto build/ios/iphoneos/Runner.app "$staging/Payload/Runner.app"
+          ditto -c -k --keepParent "$staging/Payload" "$RUNNER_TEMP/ROAD_PRO_iOS_UNSIGNED.ipa"
+          python3 scripts/verify_ipa.py "$RUNNER_TEMP/ROAD_PRO_iOS_UNSIGNED.ipa"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ROAD-PRO-iPhone-IPA-UNSIGNED
+          path: ${{ runner.temp }}/ROAD_PRO_iOS_UNSIGNED.ipa
+          if-no-files-found: error
+          retention-days: 14
