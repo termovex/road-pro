@@ -1,0 +1,81 @@
+# ROAD PRO 0.5.25
+
+## 0.5.25 – Hastane/konaklama noktaları ve tablet ses kontrolü
+- Yol üstü noktalarından Pastane kategorisi kaldırıldı.
+- Hastane noktaları OpenStreetMap `amenity=hospital` ve `healthcare=hospital` etiketlerinden aranır.
+- Konaklama noktaları otel, motel, misafirhane, hostel, apartman konaklama, dağ evi ve kamp alanı türlerinde aranır.
+- Sesli rota bildirimi kontrolü yalnızca adım listesine bağlı olmaktan çıkarıldı; rota oluşturulduğunda telefon ve tablet ekranlarında görünür.
+- Ses kontrolü uyarlanabilir Switch ile gösterilir; kapatıldığında devam eden TTS konuşması durdurulur.
+
+## Veri notu
+Yer kayıtları OpenStreetMap/Overpass verilerine bağlıdır; her bölgede tüm işletmeler bulunmayabilir ve bilgiler güncel olmayabilir.
+
+## Sürüm
+Flutter package version: 0.5.25+30
+
+
+## ROAD PRO 0.5.26 – Flutter analyze düzeltmesi
+
+Bu pakette `shared_preferences: ^2.3.2` bağımlılığı `pubspec.yaml` içinde tanımlıdır. `lib/main.dart` bu paketi kullanır. GitHub Actions iş akışı `flutter pub get` adımını analizden önce çalıştırır.
+
+**Önemli kurulum:** Yalnızca `lib/main.dart` dosyasını kopyalamayın. Proje kökündeki `pubspec.yaml` dahil bu ZIP içindeki proje dosyalarını birlikte güncelleyin; ardından Actions iş akışını yeniden çalıştırın.
+
+
+## 0.5.28 – Neon konvoy görseli ve sürücü kartları
+- Navigasyon ekranına neon konvoy rota banner'ı eklendi.
+- Sürücü kartlarına neon kenarlık ve yumuşak ışık vurgusu eklendi.
+- Canlı OpenStreetMap, GPS işaretçileri ve mor rota çizgisi korunmuştur.
+- Yeni görsel `assets/images/roadpro_neon_convoy.png` olarak projeye eklendi.
+
+
+## 0.5.29 görünüm güncellemesi
+- Harita görünümü otomatik/gece/gündüz olarak seçilebilir.
+- Otomatik mod cihazın yerel saatine göre 19:00-07:00 arasında gece haritasını uygular ve dakika başı kontrol eder.
+- Gece görünümü API anahtarı gerektirmeyen OpenStreetMap döşemelerine koyu renk filtresi uygular.
+- Seçim cihazda saklanır; küçük harita ve tam ekran harita aynı tercihi kullanır.
+- Neon Konvoy başlığı inceltildi ve daha az yer kaplayacak şekilde küçültüldü.
+
+
+## 0.5.31 – Konvoy konum paylaşımı ve kanal gizleme
+- Navigasyon ekranına 'Konumumu Konvoyla Paylaş' eylemi eklendi; bağlı LiveKit grubuna anlık GPS konumu güvenilir veri paketiyle gönderir. Sürekli konum yayını mevcut ayar açıkken devam eder.
+- Genel telsiz kanal kodu giriş alanı Telsiz ekranından kaldırıldı, Ayarlar > Telsiz Kanal Ayarları bölümüne taşındı.
+- Kanal kodu cihazda SharedPreferences ile saklanır. Ana Telsiz/Sürücüler ekranlarında kod rakamları gösterilmez; kopyalama eylemi korunur.
+- Gerçek cihazlar arası test için iki cihazın aynı oda koduyla bağlanması, konum izni ve GPS'in açık olması gerekir.
+
+## 0.5.37 – Tek konvoy sesli uyarı butonu
+- Telsiz ekranındaki Benzin, Yemek ve Mola hızlı bildirimleri kaldırıldı.
+- Acil butonu kırmızı ve tam genişlikte SESLİ UYARI olarak değiştirildi.
+- Aynı LiveKit grubuna bağlı diğer sürücülerde kırmızı uyarı ve Türkçe sesli mesaj gösterilir; cihaz destekliyorsa kadın sesi seçilir.
+- Eski sürümle uyum için acil bildirim paket kodu korundu. Tüm sürücülerin yeni sürümü kullanması önerilir.
+- Sesli uyarının cihazlar arası doğrulanması için aynı konvoy kanalına bağlı iki cihazla test yapılmalıdır.
+
+## 0.5.38 – Konvoy hızlı bildirimleri geri yüklendi
+- Benzin (turuncu), Yemek (yeşil), Mola (mavi) butonları eski sesli bildirim işlevleriyle geri eklendi.
+- Acil butonunun yerine kırmızı SESLİ UYARI butonu yer alır; aynı konvoydaki bağlı sürücülere "Dikkat! Konvoydan sesli uyarı var." mesajı okunur.
+- Dört buton aynı satırda gösterilir; dar ekranlarda etiketler uygun ölçüde küçültülür.
+- Eski acil paket kodu uyumluluk amacıyla korundu; yeni sesli mesajın alınabilmesi için alıcı cihazın bu sürüme güncellenmesi gerekir.
+
+## 0.5.39 – Gerçek sürüş navigasyonu
+- Haritada hedef belirlenip ROTA OLUŞTUR ve NAVİGASYONU BAŞLAT seçilerek ayrı canlı sürüş ekranı açılır.
+- GPS konumu yüksek doğrulukta sürekli izlenir; konvoy bağlantısı şart değildir. Yaklaşık 400 m yatay harita kapsamı, yumuşak takip, sürüş yönüne göre döndürme ve kuzey yukarı seçeneği vardır.
+- Ekranın üstünde sonraki manevra ve rota boyunca kalan mesafe gösterilir. Yaklaşık 500/150/45 m eşiklerinde Türkçe sesli uyarı (cihaz destekliyorsa kadın sesi) üretilir.
+- GPS doğruluğu 35 m'den kötü olduğunda sesli manevra ve rota dışı kararları duraklatılır. Rota dışı kararında en az üç ölçüm, en az dört saniye ve doğruluğa göre en az 45 m uzaklık kullanılır; OSRM'den mevcut hedefe yeni rota istenir. İnternet gereklidir.
+- Elle sürükleme/yakınlaştırma takibi duraklatır; TAKİBE DÖN ile yeniden merkezlenir.
+- Rota dışı bildirim, konum paylaşımı açıkken sürüş başlangıcındaki aynı bağlı konvoy kanalına gönderilir. Alıcıda kırmızı ve sesli uyarı çıkar.
+- Dört hızlı konvoy bildirimi ve normal konvoy haritası değişmeden korunur.
+- Sürüş modu ön plandaki navigasyondur; ekran kapalı/arka planda kesintisiz çalışması garanti edilmez. OSRM/OSM yol bilgileri gerçek zamanlı trafik veya şerit rehberliği sağlamaz.
+- Test: flutter test, flutter analyze ve APK derlemesi; ardından iki cihazla hareket halinde GPS, kavşak, rota dışına çıkma, elle harita kaydırma ve takip testi yapılmalıdır.
+
+## 0.5.40 – Flutter analyze düzeltmesi
+- 0.5.39 sürümünde bildirilen iki süslü parantez uyarısı giderildi.
+- Sürüş ekranında mevcut Flutter Material entegrasyonunu korumak için yalnızca bildirilen import satırındaki kullanımdan kaldırma uyarısı bastırıldı.
+- Navigasyon, konvoy ve hızlı uyarı işlevleri değişmedi.
+
+## 0.5.41 – Android derleme şablonu koruması
+- Gerçek ROAD PRO kaynakları, sesler ve görseller pakette eksiksiz bulunur.
+- GitHub Actions, derlemeden önce gerekli dosyaların ve RoadProApp sınıfının mevcut olduğunu kontrol eder. Eksik yükleme varsa hangi dosyaların eksik olduğunu bildirir.
+- Android şablonu gerekiyorsa ayrı bir geçici klasörde, önceki varsayılan com.example.road_pro kimliğiyle üretilir; yalnızca Android platform dosyaları kopyalanır. Mevcut tam Android projesi ve imzalama yapılandırması korunur. Eksik Android klasörü varsa iş akışı onu kendiliğinden silmez.
+- Flutter örnek main.dart veya widget_test.dart dosyalarının gerçek ROAD PRO uygulamasını değiştirmesi engellenir.
+- Flutter analyze ve rota testi adımları korunur.
+
+**GitHub yükleme:** ZIP dosyasını açıp içindeki lib, assets, test, .github/workflows klasörlerini, pubspec.yaml, analysis_options.yaml ve README.md dosyalarını depo köküne aktarın. ZIP dosyasını veya fazladan bir ROAD_PRO klasörünü depo içine tek başına yüklemeyin. .github gizli klasördür; iş akışı güncellemesini atlamayın. Mevcut imzalama dosyalarını veya uygulama verilerini silmeyin.
