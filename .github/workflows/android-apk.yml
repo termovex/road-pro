@@ -14,8 +14,58 @@ jobs:
         with:
           channel: stable
           cache: true
-      - name: Create Android project files
-        run: flutter create --platforms=android .
+      - name: Verify complete ROAD PRO source before generating Android files
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import sys
+          required = [
+              'pubspec.yaml',
+              'lib/main.dart',
+              'lib/drive_route.dart',
+              'lib/driving_screen.dart',
+              'test/widget_test.dart',
+              'test/drive_route_test.dart',
+              'assets/sounds/roadpro_ring.wav',
+              'assets/images/roadpro_radio.png',
+              'assets/images/roadpro_neon_convoy.png',
+          ]
+          errors = [f'Missing or empty: {name}' for name in required
+                    if not Path(name).is_file() or Path(name).stat().st_size == 0]
+          main = Path('lib/main.dart')
+          if main.is_file():
+              source = main.read_text()
+              if 'class RoadProApp' not in source or 'class MapScreen' not in source:
+                  errors.append('lib/main.dart is not the ROAD PRO application (possibly a Flutter demo).')
+              if 'package:material_ui/material_ui.dart' in source:
+                  errors.append('lib/main.dart imports unsupported material_ui instead of Flutter Material.')
+          test = Path('test/widget_test.dart')
+          if test.is_file() and 'RoadProApp' not in test.read_text():
+              errors.append('test/widget_test.dart is not the ROAD PRO test (possibly a Flutter demo).')
+          if errors:
+              for error in errors:
+                  print(f'::error::{error}')
+              sys.exit('Upload the COMPLETE ROAD PRO ZIP contents, including lib, assets, test and .github/workflows.')
+          print('ROAD PRO source and assets verified.')
+          PY
+      - name: Create Android platform files without touching ROAD PRO source
+        shell: bash
+        run: |
+          if [[ -f android/app/src/main/AndroidManifest.xml && ( -f android/app/build.gradle || -f android/app/build.gradle.kts ) && ( -f android/settings.gradle || -f android/settings.gradle.kts ) && -f android/gradlew ]]; then
+            echo "Existing Android platform configuration preserved."
+          elif [[ -e android ]]; then
+            echo "::error::Incomplete existing Android platform. Restore its original files or remove only the incomplete Android scaffold before retrying."
+            exit 1
+          else
+            scaffold="$(mktemp -d "$RUNNER_TEMP/roadpro-platform.XXXXXX")"
+            # Create the template OUTSIDE the actual project. Copy only Android platform files.
+            flutter create --no-pub --platforms=android --project-name road_pro --org com.example "$scaffold"
+            cp -a "$scaffold/android" ./android
+            if [[ ! -f .metadata && -f "$scaffold/.metadata" ]]; then
+              cp "$scaffold/.metadata" .metadata
+            fi
+          fi
+          git diff --exit-code -- lib assets test pubspec.yaml
       - name: Configure Android permissions and app label
         run: |
           python3 - <<'PY'
@@ -33,6 +83,12 @@ jobs:
           if 'android.permission.RECORD_AUDIO' not in s:
               s = s.replace(marker, permissions + '\n    ' + marker, 1)
           s = s.replace('android:label="road_pro"', 'android:label="ROAD PRO"')
+          # Fabrika ayarlarına dönüşten sonra Android yedeklemesinden eski veriler geri gelmesin.
+          import re
+          if re.search(r'<application\b[^>]*android:allowBackup=', s):
+              s = re.sub(r'(android:allowBackup=")[^"]*(")', r'\1false\2', s, count=1)
+          else:
+              s = s.replace('<application', '<application android:allowBackup="false"', 1)
           tts_queries = '''    <queries>
                   <intent>
                       <action android:name="android.intent.action.TTS_SERVICE" />
@@ -45,6 +101,7 @@ jobs:
           PY
       - run: flutter pub get
       - run: flutter analyze
+      - run: flutter test test/drive_route_test.dart
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
