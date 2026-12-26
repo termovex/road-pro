@@ -512,6 +512,20 @@ class _RadioScreenState extends State<RadioScreen> {
     }
   }
 
+  Future<void> _connectToGroup(RoadProGroup group) async {
+    final code = group.code.trim();
+    if (code.isEmpty || _connecting) return;
+    if (_connected) {
+      if (_groupController.text.trim() == code) return;
+      await _disconnect();
+    }
+    if (!mounted) return;
+    RoadProBus.selectedGroupCode.value = code;
+    _groupController.text = code;
+    setState(() {});
+    await _connect();
+  }
+
   void _onLocationSharingChanged() {
     if (!RoadProBus.locationSharing.value) {
       _positionSubscription?.cancel();
