@@ -1,0 +1,399 @@
+import 'dart:async';
+import 'dart:math';
+// Material API is retained for compatibility with the existing app.
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:latlong2/latlong.dart';
+import 'package:flutter_tts/flutter_tts.dart';
+import 'drive_route.dart';
+
+class DrivingScreen extends StatefulWidget {
+  final DriveRoute route;
+  final LatLng target;
+  final String targetName;
+  final ValueNotifier<bool> nightMap;
+  final bool voiceEnabled;
+  final Listenable peerUpdates;
+  final Listenable targetUpdates;
+  final bool Function() targetChanged;
+  final List<Marker> Function() peerMarkers;
+  final ValueChanged<DriveRoute> onReroute;
+  final Future<void> Function() onDeviation;
+  const DrivingScreen({super.key, required this.route, required this.target,
+    required this.targetName, required this.nightMap, required this.voiceEnabled,
+    required this.peerUpdates, required this.targetUpdates, required this.targetChanged,
+    required this.peerMarkers, required this.onReroute,
+    required this.onDeviation});
+  @override
+  State<DrivingScreen> createState() => _DrivingScreenState();
+}
+
+class _DrivingScreenState extends State<DrivingScreen> with SingleTickerProviderStateMixin {
+  static const accent = Color(0xFFFFD400);
+  static const panel = Color(0xFF171717);
+  final _map = MapController();
+  final _tts = FlutterTts();
+  late final AnimationController _cameraAnimation;
+  late DriveRoute _route;
+  StreamSubscription<Position>? _gps;
+  Timer? _watchdog;
+  Position? _fix;
+  DateTime? _lastFixAt;
+  DateTime? _offSince;
+  DateTime? _lastReroute;
+  int _offCount = 0;
+  double? _progress;
+  double _heading = 0, _width = 400;
+  LatLng? _cameraStart, _cameraEnd;
+  double _startZoom = 16, _endZoom = 16, _startRotation = 0, _rotationDiff = 0;
+  bool _mapReady = false, _follow = true, _headingUp = true;
+  bool _rerouting = false, _offRoute = false, _deviationSent = false, _arrived = false;
+  bool _voiceReady = false, _startingGps = false;
+  late bool _voice;
+  String? _gpsError, _routeError;
+  final Set<String> _spoken = {};
+  bool get _fresh => _lastFixAt != null &&
+    DateTime.now().difference(_lastFixAt!) < const Duration(seconds: 15);
+  bool get _accurate => _fix != null && _fix!.accuracy.isFinite && _fix!.accuracy <= 35;
+  bool get _guidanceReady => _fresh && _accurate && _progress != null && !_offRoute && !_rerouting;
+
+  @override
+  void initState() {
+    super.initState();
+    _route = widget.route;
+    _voice = widget.voiceEnabled;
+    _cameraAnimation = AnimationController(vsync: this, duration: const Duration(milliseconds: 650))
+      ..addListener(_animateCamera);
+    widget.nightMap.addListener(_refresh);
+    widget.peerUpdates.addListener(_refresh);
+    widget.targetUpdates.addListener(_refresh);
+    _watchdog = Timer.periodic(const Duration(seconds: 3), (_) => _refresh());
+    unawaited(_configureVoice());
+    unawaited(_startGps());
+  }
+
+  void _refresh() { if (mounted) setState(() {}); }
+
+  Future<void> _configureVoice() async {
+    try {
+      await _tts.setLanguage('tr-TR');
+      await _tts.setSpeechRate(.46);
+      await _tts.setPitch(1.12);
+      try {
+        final dynamic voices = await _tts.getVoices;
+        if (voices is List) {
+          for (final v in voices.whereType<Map>()) {
+            final locale = (v['locale'] ?? '').toString().toLowerCase();
+            final description = '${v['name']} ${v['gender']}'.toLowerCase();
+            if (locale.startsWith('tr') && v['name'] != null &&
+                (description.contains('female') || description.contains('woman'))) {
+              await _tts.setVoice({'name': v['name'].toString(), 'locale': v['locale'].toString()});
+              break;
+            }
+          }
+        }
+      } catch (_) { /* default Turkish voice */ }
+      if (mounted) _voiceReady = true;
+    } catch (_) { /* visual guidance remains available */ }
+  }
+
+  Future<void> _say(String text) async {
+    if (!mounted || !_voice || !_voiceReady) return;
+    try { await _tts.speak(text); } catch (_) {}
+  }
+
+  Future<void> _startGps() async {
+    if (_startingGps) return;
+    setState(() { _startingGps = true; _gpsError = null; });
+    try {
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) permission = await Geolocator.requestPermission();
+      if (permission == LocationPermission.denied || permission == LocationPermission.deniedForever) {
+        throw Exception('Konum izni gerekli. Cihaz ayarlarından izin verin.');
+      }
+      if (!await Geolocator.isLocationServiceEnabled()) throw Exception('GPS hizmetini açın.');
+      await _gps?.cancel();
+      if (!mounted) return;
+      _gps = Geolocator.getPositionStream(locationSettings: const LocationSettings(
+        accuracy: LocationAccuracy.bestForNavigation, distanceFilter: 0,
+      )).listen(_onFix, onError: (Object error) {
+        if (mounted) setState(() => _gpsError = 'GPS bağlantısı kesildi. Tekrar deneyin.');
+      });
+      // A fresh initial fix lets stationary drivers start the route as well.
+      final initial = await Geolocator.getCurrentPosition(locationSettings: const LocationSettings(
+        accuracy: LocationAccuracy.bestForNavigation, timeLimit: Duration(seconds: 15)));
+      if (mounted && (_fix == null || initial.timestamp.isAfter(_fix!.timestamp))) _onFix(initial);
+    } catch (e) {
+      if (mounted && _fix == null) setState(() => _gpsError = 'Konum alınamadı: $e');
+    } finally {
+      if (mounted) setState(() => _startingGps = false);
+    }
+  }
+
+  void _onFix(Position p) {
+    if (!mounted || DateTime.now().difference(p.timestamp) > const Duration(seconds: 15)) return;
+    if (_fix != null && !p.timestamp.isAfter(_fix!.timestamp)) return;
+    final point = LatLng(p.latitude, p.longitude);
+    final prior = _fix;
+    if (!_fresh) { _offCount = 0; _offSince = null; }
+    _fix = p;
+    _lastFixAt = DateTime.now();
+    _gpsError = null;
+    if (_accurate) {
+      if (p.speed >= 1.5 && p.heading.isFinite && p.heading >= 0 &&
+          (p.headingAccuracy <= 45 || p.headingAccuracy == 0)) {
+        _heading = p.heading % 360;
+      } else if (prior != null && p.speed >= 1.5 &&
+          driveDistance(LatLng(prior.latitude, prior.longitude), point) >= 8) {
+        _heading = Geolocator.bearingBetween(prior.latitude, prior.longitude, p.latitude, p.longitude);
+      }
+      if (!_arrived && !_rerouting) _updateGuidance(point, p);
+    } else {
+      _offCount = 0; _offSince = null;
+    }
+    setState(() {});
+    if (_follow && _accurate) _focusCamera();
+  }
+
+  void _updateGuidance(LatLng point, Position p) {
+    var match = _route.match(point, previous: _progress);
+    // Reacquire after a prolonged GPS interruption without mistaking a nearby crossing for progress.
+    if (match.distance > 1500) match = _route.match(point);
+    final threshold = max(45.0, p.accuracy * 2);
+    if (match.distance > threshold) {
+      _offSince ??= DateTime.now();
+      _offCount++;
+      _offRoute = true;
+      if (_offCount >= 3 && DateTime.now().difference(_offSince!) >= const Duration(seconds: 4)) {
+        if (!_deviationSent) {
+          _deviationSent = true;
+          unawaited(widget.onDeviation());
+          unawaited(_say('Rotadan ayrıldınız. Yeni rota hesaplanıyor.'));
+        }
+        if (_lastReroute == null || DateTime.now().difference(_lastReroute!) > const Duration(seconds: 20)) {
+          unawaited(_reroute(point));
+        }
+      }
+      return;
+    }
+    _offRoute = false; _offCount = 0; _offSince = null; _deviationSent = false; _routeError = null;
+    _progress = match.progress;
+    final remaining = max(0.0, _route.length - match.progress);
+    if (remaining <= 35 && driveDistance(point, _route.points.last) <= 45) {
+      _arrived = true;
+      unawaited(_say('Hedefinize ulaştınız.'));
+      return;
+    }
+    final index = _route.nextStep(match.progress);
+    final step = _route.steps[index];
+    final meters = max(0.0, step.at - match.progress);
+    if (!_voice || !_voiceReady || step.type == 'depart') return;
+    final int? thresholdVoice = meters <= 45 ? 45 : meters <= 150 ? 150 : meters <= 500 ? 500 : null;
+    if (thresholdVoice != null && _spoken.add('$index:$thresholdVoice')) {
+      // Mark farther thresholds as handled if GPS first arrives close to a maneuver.
+      for (final t in [45, 150, 500]) {
+        if (t > thresholdVoice) _spoken.add('$index:$t');
+      }
+      final distance = max(10, (meters / 10).round() * 10);
+      unawaited(_say('$distance metre sonra, ${step.instruction}.'));
+    }
+  }
+
+  Future<void> _reroute(LatLng point) async {
+    if (_rerouting || _arrived || !mounted) return;
+    setState(() { _rerouting = true; _routeError = null; });
+    _lastReroute = DateTime.now();
+    try {
+      final revised = await DriveRoute.fetch(point, widget.target);
+      if (!mounted) return;
+      setState(() {
+        _route = revised; _progress = null; _spoken.clear();
+        _offRoute = false; _offCount = 0; _offSince = null;
+      });
+      widget.onReroute(revised);
+      unawaited(_say('Yeni rota hazır.'));
+    } catch (_) {
+      if (mounted) setState(() => _routeError = 'Yeni rota alınamadı. Bağlantıyı kontrol edin.');
+    } finally {
+      if (mounted) setState(() => _rerouting = false);
+    }
+  }
+
+  double _zoomFor(LatLng p) {
+    final metersPerPixelAtZero = 156543.03392 * cos(p.latitude * pi / 180).abs();
+    return (log(metersPerPixelAtZero * _width / 400) / ln2).clamp(2.0, 19.0).toDouble();
+  }
+
+  void _focusCamera({bool instant = false}) {
+    if (!_mapReady || !_follow || _fix == null) return;
+    final p = LatLng(_fix!.latitude, _fix!.longitude);
+    final angle = _headingUp ? -_heading : 0.0;
+    final zoom = _zoomFor(p);
+    _cameraAnimation.stop();
+    if (instant) {
+      _map.moveAndRotate(p, zoom, angle);
+      return;
+    }
+    final camera = _map.camera;
+    _cameraStart = camera.center; _cameraEnd = p;
+    _startZoom = camera.zoom; _endZoom = zoom;
+    _startRotation = camera.rotation;
+    _rotationDiff = (angle - _startRotation + 540) % 360 - 180;
+    _cameraAnimation.forward(from: 0);
+  }
+
+  void _animateCamera() {
+    if (!_mapReady || !_follow || _cameraStart == null || _cameraEnd == null) return;
+    final t = Curves.easeOutCubic.transform(_cameraAnimation.value);
+    final a = _cameraStart!, b = _cameraEnd!;
+    final deltaLon = (b.longitude - a.longitude + 540) % 360 - 180;
+    _map.moveAndRotate(LatLng(a.latitude + (b.latitude - a.latitude) * t, a.longitude + deltaLon * t),
+      _startZoom + (_endZoom - _startZoom) * t, _startRotation + _rotationDiff * t);
+  }
+
+  void _manualMap() {
+    if (!_follow) return;
+    _cameraAnimation.stop();
+    setState(() => _follow = false);
+  }
+
+  String _distance(double meters) => meters < 1000
+      ? '${meters.round()} m' : '${(meters / 1000).toStringAsFixed(1)} km';
+
+  IconData _turnIcon(DriveStep step) {
+    if (step.type == 'arrive') return Icons.flag;
+    if (step.modifier.contains('left')) return Icons.turn_left;
+    if (step.modifier.contains('right')) return Icons.turn_right;
+    return Icons.straight;
+  }
+
+  Widget _guidance() {
+    final progress = _progress;
+    final step = progress == null ? null : _route.steps[_route.nextStep(progress)];
+    final valid = _guidanceReady && !_arrived;
+    final message = _arrived ? 'Hedefe ulaştınız' : _rerouting ? 'Yeni rota hesaplanıyor…' :
+      _routeError ?? (_gpsError ?? (!_fresh ? 'GPS konumu bekleniyor…' : !_accurate
+        ? 'GPS doğruluğu düşük' : _offRoute ? 'Rota dışında · konum doğrulanıyor'
+        : step?.instruction ?? 'Rotaya doğru ilerleyin'));
+    return Container(
+      color: panel, padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+      child: Row(children: [
+        Icon(_arrived ? Icons.flag : valid && step != null ? _turnIcon(step) : Icons.navigation, color: accent, size: 42),
+        const SizedBox(width: 14),
+        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          if (valid && step != null) Text(_distance(max(0.0, step.at - progress!)),
+              style: const TextStyle(color: accent, fontSize: 32, fontWeight: FontWeight.w900)),
+          Text(message, style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w800)),
+        ])),
+        if (_gpsError != null) IconButton(onPressed: _startingGps ? null : _startGps,
+            icon: const Icon(Icons.refresh, color: accent), tooltip: 'GPS tekrar dene'),
+          if (_routeError != null && _fresh && _accurate && !_rerouting)
+            IconButton(onPressed: () => _reroute(LatLng(_fix!.latitude, _fix!.longitude)),
+              icon: const Icon(Icons.refresh, color: accent), tooltip: 'Rotayı tekrar hesapla'),
+      ]),
+    );
+  }
+
+  Widget _tiles() {
+    final tiles = TileLayer(urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+      userAgentPackageName: 'com.roadpro.app', maxZoom: 19);
+    if (!widget.nightMap.value) return tiles;
+    return ColorFiltered(colorFilter: const ColorFilter.matrix([
+      .34, 0, 0, 0, 0, 0, .38, 0, 0, 0, 0, 0, .52, 0, 10, 0, 0, 0, 1, 0,
+    ]), child: tiles);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final point = _fix == null ? _route.points.first : LatLng(_fix!.latitude, _fix!.longitude);
+    final remaining = _progress == null ? _route.length : max(0.0, _route.length - _progress!);
+    return Scaffold(
+      backgroundColor: const Color(0xFF090909),
+      appBar: AppBar(backgroundColor: panel, title: const Text('SÜRÜŞ MODU'),
+        actions: [
+          IconButton(tooltip: _voice ? 'Sesi kapat' : 'Sesi aç',
+            onPressed: () { setState(() => _voice = !_voice); if (!_voice) unawaited(_tts.stop()); },
+            icon: Icon(_voice ? Icons.volume_up : Icons.volume_off, color: accent)),
+          IconButton(tooltip: _headingUp ? 'Kuzey yukarı' : 'Sürüş yönü yukarı',
+            onPressed: () { setState(() => _headingUp = !_headingUp); if (_follow) _focusCamera(); },
+            icon: Icon(_headingUp ? Icons.navigation : Icons.explore, color: accent)),
+        ]),
+      body: SafeArea(child: Column(children: [
+        _guidance(),
+        if (widget.targetChanged())
+          Container(color: const Color(0xFF784900), padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Row(children: [
+              const Expanded(child: Text('Konvoy hedefi değişti. Bu sürüş eski hedefe devam ediyor.',
+                style: TextStyle(color: Colors.white, fontSize: 12))),
+              TextButton(onPressed: () => Navigator.of(context).pop(),
+                child: const Text('YENİ ROTA', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold))),
+            ])),
+        Expanded(child: LayoutBuilder(builder: (context, constraints) {
+          final widthChanged = (_width - constraints.maxWidth).abs() > 10;
+          _width = constraints.maxWidth;
+          if (widthChanged && _mapReady && _follow) {
+            WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted) _focusCamera(); });
+          }
+          return Stack(children: [
+            FlutterMap(mapController: _map,
+              options: MapOptions(initialCenter: point, initialZoom: _zoomFor(point), maxZoom: 19,
+                onMapReady: () { _mapReady = true; _focusCamera(instant: true); },
+                onPositionChanged: (_, hasGesture) { if (hasGesture) _manualMap(); }),
+              children: [
+                _tiles(),
+                PolylineLayer(polylines: [
+                  Polyline(points: _route.points, color: const Color(0xFF652D9C), strokeWidth: 13),
+                  Polyline(points: _route.points, color: const Color(0xFFCFA2FF), strokeWidth: 7),
+                ]),
+                MarkerLayer(markers: [
+                  ...widget.peerMarkers(),
+                  Marker(point: widget.target, width: 42, height: 42, rotate: true,
+                    child: const Icon(Icons.location_on, size: 40, color: Colors.redAccent)),
+                  if (_fix != null) Marker(point: point, width: 56, height: 56,
+                    child: Transform.rotate(angle: _heading * pi / 180, child: Container(
+                      decoration: BoxDecoration(color: const Color(0xFF161616), shape: BoxShape.circle,
+                        border: Border.all(color: accent, width: 3)),
+                      child: const Icon(Icons.navigation, color: accent, size: 38)))),
+                ]),
+              ]),
+            Positioned(right: 12, bottom: 34, child: FilledButton.icon(
+              onPressed: () { setState(() => _follow = true); _focusCamera(); },
+              icon: Icon(_follow ? Icons.gps_fixed : Icons.my_location),
+              label: Text(_follow ? 'TAKİP AÇIK' : 'TAKİBE DÖN'),
+              style: FilledButton.styleFrom(backgroundColor: accent, foregroundColor: Colors.black))),
+            const Positioned(left: 6, bottom: 4, child: Text('© OpenStreetMap katkıcıları',
+              style: TextStyle(color: Colors.white, backgroundColor: Colors.black87, fontSize: 10))),
+          ]);
+        })),
+        Container(color: panel, padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          child: Row(children: [
+            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(widget.targetName, maxLines: 1, overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700)),
+              Text(_arrived ? 'Varış tamamlandı' : _guidanceReady ? '${_distance(remaining)} kaldı' : 'Rota: ${_distance(_route.length)}',
+                style: const TextStyle(color: accent, fontSize: 18, fontWeight: FontWeight.w900)),
+            ])),
+            if (_fresh && _accurate && _fix != null && _fix!.speed.isFinite) Text('${max(0, (_fix!.speed * 3.6).round())} km/sa',
+              style: const TextStyle(color: Colors.white, fontSize: 16)),
+            const SizedBox(width: 8),
+            IconButton(tooltip: 'Sürüş modunu bitir', onPressed: () => Navigator.of(context).pop(),
+              icon: const Icon(Icons.stop_circle, color: Colors.redAccent, size: 32)),
+          ])),
+      ])),
+    );
+  }
+
+  @override
+  void dispose() {
+    widget.nightMap.removeListener(_refresh);
+    widget.peerUpdates.removeListener(_refresh);
+    widget.targetUpdates.removeListener(_refresh);
+    _watchdog?.cancel();
+    _gps?.cancel();
+    _cameraAnimation.dispose();
+    unawaited(_tts.stop());
+    super.dispose();
+  }
+}
