@@ -24,8 +24,10 @@ jobs:
               'lib/main.dart',
               'lib/drive_route.dart',
               'lib/driving_screen.dart',
+              'lib/hold_to_talk.dart',
               'test/widget_test.dart',
               'test/drive_route_test.dart',
+              'test/hold_to_talk_test.dart',
               'assets/sounds/roadpro_ring.wav',
               'assets/images/roadpro_radio.png',
               'assets/images/roadpro_neon_convoy.png',
@@ -101,7 +103,7 @@ jobs:
           PY
       - run: flutter pub get
       - run: flutter analyze
-      - run: flutter test test/drive_route_test.dart
+      - run: flutter test test/drive_route_test.dart test/hold_to_talk_test.dart
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
