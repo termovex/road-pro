@@ -23,10 +23,18 @@ jobs:
               'pubspec.yaml',
               'lib/main.dart',
               'lib/drive_route.dart',
+              'lib/address_search.dart',
+              'lib/session_access.dart',
+              'lib/convoy_notice_speech.dart',
+              'lib/convoy_presence.dart',
               'lib/driving_screen.dart',
               'lib/hold_to_talk.dart',
               'test/widget_test.dart',
               'test/drive_route_test.dart',
+              'test/address_search_test.dart',
+              'test/session_access_test.dart',
+              'test/convoy_notice_speech_test.dart',
+              'test/convoy_presence_test.dart',
               'test/hold_to_talk_test.dart',
               'lib/convoy_monitor.dart',
               'lib/offline_maps.dart',
@@ -119,7 +127,7 @@ jobs:
       - run: flutter pub get
       - run: cd server && python3 -m unittest -v
       - run: flutter analyze
-      - run: flutter test test/drive_route_test.dart test/hold_to_talk_test.dart test/convoy_monitor_test.dart
+      - run: flutter test test/drive_route_test.dart test/hold_to_talk_test.dart test/convoy_monitor_test.dart test/address_search_test.dart test/session_access_test.dart test/convoy_notice_speech_test.dart test/convoy_presence_test.dart
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
