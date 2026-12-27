@@ -1,0 +1,3784 @@
+// Flutter SDK uyumluluğu: material.dart bu projede doğru Flutter UI paketidir.
+// ignore_for_file: deprecated_member_use
+
+import 'dart:convert';
+import 'dart:async';
+import 'dart:math';
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'drive_route.dart';
+import 'driving_screen.dart';
+import 'hold_to_talk.dart';
+import 'package:http/http.dart' as http;
+import 'package:livekit_client/livekit_client.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
+import 'package:flutter_tts/flutter_tts.dart';
+import 'package:flutter/services.dart';
+import 'package:audioplayers/audioplayers.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:flutter_image_compress/flutter_image_compress.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
+
+const liveKitTokenServerId = 'roadpro-h8cs1q';
+const defaultRoomName = 'road-pro-aile';
+
+// Konvoy telsiz çağrı adları: ilk bağlanan ALFA, ardından NATO fonetik alfabesi.
+const List<String> roadProCallsigns = <String>[
+  'ALFA', 'BRAVO', 'CHARLIE', 'DELTA', 'ECHO', 'FOXTROT', 'GOLF', 'HOTEL',
+  'INDIA', 'JULIETT', 'KILO', 'LIMA', 'MIKE', 'NOVEMBER', 'OSCAR', 'PAPA',
+  'QUEBEC', 'ROMEO', 'SIERRA', 'TANGO', 'UNIFORM', 'VICTOR', 'WHISKEY',
+  'X-RAY', 'YANKEE', 'ZULU',
+];
+
+String roadProCallsignFor(int number) {
+  if (number <= 0) return 'ALFA';
+  if (number <= roadProCallsigns.length) return roadProCallsigns[number - 1];
+  final cycle = ((number - 1) ~/ roadProCallsigns.length) + 1;
+  return '${roadProCallsigns[(number - 1) % roadProCallsigns.length]} $cycle';
+}
+
+class RoadProPeer {
+  final String name;
+  final double latitude;
+  final double longitude;
+  final DateTime updatedAt;
+  final String vehicleType;
+  final int driverNumber;
+  const RoadProPeer(this.name, this.latitude, this.longitude, this.updatedAt, {this.vehicleType = 'car', this.driverNumber = 0});
+}
+
+class RoadProRouteTarget {
+  final String name;
+  final double latitude;
+  final double longitude;
+  const RoadProRouteTarget(this.name, this.latitude, this.longitude);
+}
+
+class RoadProPlace {
+  final String id;
+  final String name;
+  final String category;
+  final double latitude;
+  final double longitude;
+  final String address;
+  const RoadProPlace({required this.id, required this.name, required this.category, required this.latitude, required this.longitude, required this.address});
+}
+
+
+class RoadProPhoto {
+  final String id;
+  final String path;
+  final String sender;
+  final DateTime sentAt;
+  final String status;
+  const RoadProPhoto({required this.id, required this.path, required this.sender, required this.sentAt, required this.status});
+  Map<String, dynamic> toJson() => {'id': id, 'path': path, 'sender': sender, 'sentAt': sentAt.toIso8601String(), 'status': status};
+  factory RoadProPhoto.fromJson(Map<String, dynamic> json) => RoadProPhoto(
+    id: json['id']?.toString() ?? '',
+    path: json['path']?.toString() ?? '',
+    sender: json['sender']?.toString() ?? 'Bilinmeyen',
+    sentAt: DateTime.tryParse(json['sentAt']?.toString() ?? '') ?? DateTime.now(),
+    status: json['status']?.toString() ?? 'Kaydedildi',
+  );
+}
+
+class _RoadProIncomingPhoto {
+  final String sender;
+  final int total;
+  final Map<int, List<int>> chunks = {};
+  _RoadProIncomingPhoto(this.sender, this.total);
+}
+
+class RoadProPhotos {
+  static final ValueNotifier<List<RoadProPhoto>> items = ValueNotifier([]);
+  static final ValueNotifier<int> unread = ValueNotifier(0);
+  static final Map<String, _RoadProIncomingPhoto> _incoming = {};
+  static const _historyKey = 'roadpro_photo_history';
+
+  static Future<void> load() async {
+    final raw = RoadProBus.preferences?.getString(_historyKey);
+    if (raw == null || raw.isEmpty) return;
+    try {
+      final list = (jsonDecode(raw) as List).cast<Map>();
+      items.value = list.map((e) => RoadProPhoto.fromJson(Map<String, dynamic>.from(e)))
+          .where((p) => File(p.path).existsSync()).toList();
+    } catch (_) {}
+  }
+
+  static Future<void> _persist() async {
+    await RoadProBus.preferences?.setString(_historyKey, jsonEncode(items.value.map((p) => p.toJson()).toList()));
+  }
+
+  static Future<String> saveBytes(List<int> bytes, {required String sender, required String id, required String status}) async {
+    final dir = await getApplicationDocumentsDirectory();
+    final folder = Directory('${dir.path}/roadpro_photos');
+    if (!await folder.exists()) await folder.create(recursive: true);
+    final file = File('${folder.path}/$id.jpg');
+    await file.writeAsBytes(bytes, flush: true);
+    final record = RoadProPhoto(id: id, path: file.path, sender: sender, sentAt: DateTime.now(), status: status);
+    items.value = [record, ...items.value];
+    await _persist();
+    return file.path;
+  }
+
+  static Future<void> handlePacket(Map<String, dynamic> data) async {
+    final id = data['id']?.toString() ?? '';
+    final index = (data['index'] as num?)?.toInt() ?? -1;
+    final total = (data['total'] as num?)?.toInt() ?? 0;
+    if (id.isEmpty || index < 0 || total < 1 || total > 1000) return;
+    final sender = data['sender']?.toString() ?? 'Bilinmeyen';
+    final state = _incoming.putIfAbsent(id, () => _RoadProIncomingPhoto(sender, total));
+    try {
+      state.chunks[index] = base64Decode(data['chunk']?.toString() ?? '');
+      if (state.chunks.length != state.total) return;
+      final bytes = <int>[];
+      for (var i = 0; i < state.total; i++) {
+        final part = state.chunks[i];
+        if (part == null) return;
+        bytes.addAll(part);
+      }
+      _incoming.remove(id);
+      await saveBytes(bytes, sender: sender, id: id, status: 'Alındı');
+      unread.value++;
+    } catch (_) {
+      _incoming.remove(id);
+    }
+  }
+
+  static Future<void> send(File file, {String? destinationIdentity}) async {
+    final participant = RoadProBus.room?.localParticipant;
+    if (participant == null) throw Exception('Önce konvoy grubuna bağlan.');
+    final bytes = await file.readAsBytes();
+    const chunkSize = 7000;
+    final total = (bytes.length / chunkSize).ceil();
+    final id = '${DateTime.now().microsecondsSinceEpoch}_${RoadProBus.myIdentity.hashCode.abs()}';
+    for (var i = 0; i < total; i++) {
+      final start = i * chunkSize;
+      final end = min(start + chunkSize, bytes.length);
+      final packet = jsonEncode({
+        'id': id, 'index': i, 'total': total, 'sender': RoadProBus.myName,
+        'chunk': base64Encode(bytes.sublist(start, end)),
+      });
+      await participant.publishData(
+        utf8.encode(packet),
+        reliable: true,
+        destinationIdentities: destinationIdentity == null ? null : [destinationIdentity],
+        topic: 'roadpro-photo',
+      );
+    }
+    await saveBytes(bytes, sender: RoadProBus.myName, id: id, status: 'Gönderildi');
+  }
+}
+
+class RoadProGroup {
+  final String name;
+  final String code;
+  const RoadProGroup(this.name, this.code);
+}
+
+class RoadProBus {
+  static Room? room;
+  static String myName = '';
+  static String myIdentity = '';
+  static SharedPreferences? preferences;
+  static int driverNumber = 1;
+  static String vehicleType = 'car';
+  static final ValueNotifier<bool> radioReady = ValueNotifier(false);
+  static final ValueNotifier<bool> transmitting = ValueNotifier(false);
+  static final ValueNotifier<bool> radioDucked = ValueNotifier(false);
+  static final ValueNotifier<String> connectionStatus = ValueNotifier('BAĞLI DEĞİL');
+  static Future<void> Function(bool)? talkAction;
+  static Future<void> Function(String)? noticeAction;
+  static String activeRoomName = '';
+  static bool _speakersActive = false;
+  static int _speechHolds = 0;
+  static void updateRadioDuck() {
+    radioDucked.value = transmitting.value || _speakersActive || _speechHolds > 0;
+  }
+  static void setSpeakersActive(bool active) {
+    _speakersActive = active;
+    updateRadioDuck();
+  }
+  static void beginSpeech() {
+    _speechHolds++;
+    updateRadioDuck();
+  }
+  static void endSpeech() {
+    if (_speechHolds > 0) _speechHolds--;
+    updateRadioDuck();
+  }
+  static final ValueNotifier<String?> incomingCall = ValueNotifier(null);
+  static final ValueNotifier<Map<String, String>?> incomingConvoyNotice = ValueNotifier(null);
+  static final ValueNotifier<int> incomingCallCancel = ValueNotifier(0);
+  static Position? myPosition;
+  static final ValueNotifier<Map<String, RoadProPeer>> peers = ValueNotifier({});
+  static final ValueNotifier<RoadProRouteTarget?> routeTarget = ValueNotifier(null);
+  static final ValueNotifier<int> resetSignal = ValueNotifier(0);
+  static final ValueNotifier<String> selectedGroupCode = ValueNotifier('');
+  static final ValueNotifier<int> connectGroupRequest = ValueNotifier(0);
+  static final ValueNotifier<bool> locationSharing = ValueNotifier(true);
+  static final ValueNotifier<List<RoadProGroup>> groups = ValueNotifier([]);
+  static void clear({bool preserveRoute = false}) {
+    room = null;
+    activeRoomName = '';
+    radioReady.value = false;
+    transmitting.value = false;
+    connectionStatus.value = 'BAĞLI DEĞİL';
+    setSpeakersActive(false);
+    myIdentity = '';
+    incomingCall.value = null;
+    _roomConnectionNotifier.value = null;
+    myPosition = null;
+    peers.value = {};
+    if (!preserveRoute) routeTarget.value = null;
+  }
+}
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  RoadProBus.preferences = await SharedPreferences.getInstance();
+  await RoadProPhotos.load();
+  RoadProBus.driverNumber = RoadProBus.preferences?.getInt('roadpro_driver_number') ?? 1;
+  RoadProBus.vehicleType = RoadProBus.preferences?.getString('roadpro_vehicle_type') ?? 'car';
+  RoadProBus.selectedGroupCode.value = RoadProBus.preferences?.getString('roadpro_selected_group_code') ?? '';
+  _startRoadProThemeClock();
+  await LiveKitClient.initialize();
+  runApp(const RoadProApp());
+}
+
+const yellow = Color(0xFFFFD400);
+const bg = Color(0xFF090909);
+const panel = Color(0xFF171717);
+const muted = Color(0xFF9B9B9B);
+// Harita görünümü: kullanıcı otomatik/gece/gündüz seçebilir.
+final ValueNotifier<bool> roadProNightMap = ValueNotifier<bool>(true);
+final ValueNotifier<String> roadProMapThemeMode = ValueNotifier<String>('auto');
+Timer? _roadProThemeClock;
+
+bool _isNightByLocalTime([DateTime? now]) {
+  final time = now ?? DateTime.now();
+  return time.hour >= 19 || time.hour < 7;
+}
+
+Future<void> setRoadProMapThemeMode(String mode) async {
+  roadProMapThemeMode.value = mode;
+  final night = mode == 'night' || (mode == 'auto' && _isNightByLocalTime());
+  roadProNightMap.value = night;
+  await RoadProBus.preferences?.setString('roadpro_map_theme_mode', mode);
+}
+
+void _startRoadProThemeClock() {
+  final savedMode = RoadProBus.preferences?.getString('roadpro_map_theme_mode') ?? 'auto';
+  roadProMapThemeMode.value = savedMode;
+  roadProNightMap.value = savedMode == 'night' || (savedMode == 'auto' && _isNightByLocalTime());
+  _roadProThemeClock?.cancel();
+  _roadProThemeClock = Timer.periodic(const Duration(minutes: 1), (_) {
+    if (roadProMapThemeMode.value == 'auto') {
+      roadProNightMap.value = _isNightByLocalTime();
+    }
+  });
+}
+
+class RoadProApp extends StatelessWidget {
+  const RoadProApp({super.key});
+
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+        title: 'ROAD PRO',
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData(
+          brightness: Brightness.dark,
+          scaffoldBackgroundColor: bg,
+          colorScheme: const ColorScheme.dark(
+            primary: yellow,
+            secondary: yellow,
+            surface: panel,
+          ),
+          useMaterial3: true,
+        ),
+        home: const EntryGate(),
+      );
+}
+
+
+class EntryGate extends StatefulWidget {
+  const EntryGate({super.key});
+  @override
+  State<EntryGate> createState() => _EntryGateState();
+}
+
+class _EntryGateState extends State<EntryGate> {
+  bool _entered = false;
+
+  Future<void> _enterRoadPro() async {
+    final prefs = RoadProBus.preferences;
+    final savedType = prefs?.getString('roadpro_vehicle_type');
+    String? selected = savedType;
+    selected ??= await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: panel,
+        title: const Text('Araç türünü seç'),
+        content: const Text('ROAD PRO haritasında hangi araç simgesi kullanılsın?'),
+        actions: [
+          OutlinedButton.icon(
+            onPressed: () => Navigator.pop(ctx, 'car'),
+            icon: const Icon(Icons.directions_car),
+            label: const Text('OTOMOBİL'),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.pop(ctx, 'motorcycle'),
+            icon: const Icon(Icons.two_wheeler),
+            label: const Text('MOTOSİKLET'),
+          ),
+        ],
+      ),
+    );
+    if (selected == null) return;
+    RoadProBus.vehicleType = selected;
+    await prefs?.setString('roadpro_vehicle_type', selected);
+    if (mounted) setState(() => _entered = true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_entered) return const MainShell();
+    return Scaffold(
+      body: Container(
+        width: double.infinity,
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter,
+            colors: [Color(0xFF181818), Color(0xFF050505), Color(0xFF000000)]),
+        ),
+        child: SafeArea(child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+          const Spacer(),
+          Container(width: 126, height: 126, decoration: BoxDecoration(
+            color: yellow, borderRadius: BorderRadius.circular(32),
+            border: Border.all(color: Colors.white.withValues(alpha: .22), width: 2),
+            boxShadow: [BoxShadow(color: yellow.withValues(alpha: .28), blurRadius: 42, spreadRadius: 5)],
+          ), alignment: Alignment.center,
+            child: const Text('RP', style: TextStyle(color: Colors.black, fontSize: 56, fontWeight: FontWeight.w900, letterSpacing: -4))),
+          const SizedBox(height: 28),
+          const Text('ROAD PRO', style: TextStyle(color: Colors.white, fontSize: 36, fontWeight: FontWeight.w900, letterSpacing: 4, shadows: [Shadow(color: yellow, blurRadius: 18)])),
+          const SizedBox(height: 8),
+          const Text('KONVOY • NAVİGASYON • TELSİZ', style: TextStyle(color: yellow, fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: 1.7)),
+          const Spacer(),
+          Padding(padding: const EdgeInsets.symmetric(horizontal: 34), child: SizedBox(width: double.infinity, height: 56,
+            child: FilledButton.icon(
+              onPressed: _enterRoadPro,
+              style: FilledButton.styleFrom(backgroundColor: yellow, foregroundColor: Colors.black, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15))),
+              icon: const Icon(Icons.login), label: const Text('GİRİŞ', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900, letterSpacing: 1.2)),
+            ))),
+          const SizedBox(height: 42),
+        ])),
+      ),
+    );
+  }
+}
+
+class MainShell extends StatefulWidget {
+  const MainShell({super.key});
+
+  @override
+  State<MainShell> createState() => _MainShellState();
+}
+
+class _MainShellState extends State<MainShell> {
+  int tab = 0;
+  final titles = const [
+    'ROAD PRO',
+    'CANLI HARİTA',
+    'CANLI RADYO',
+    'SÜRÜCÜLER',
+    'NEON PHOTO',
+    'AYARLAR',
+  ];
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(
+          title: Row(children: [
+            Container(
+              width: 34,
+              height: 34,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: yellow,
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: const Text(
+                'RP',
+                style: TextStyle(
+                  color: Colors.black,
+                  fontWeight: FontWeight.w900,
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Text(
+              titles[tab],
+              style: const TextStyle(
+                fontWeight: FontWeight.w900,
+                letterSpacing: 1,
+              ),
+            ),
+          ]),
+          actions: tab == 0
+              ? [
+                  IconButton(
+                    tooltip: 'Sıfırla',
+                    onPressed: () async {
+                      final ok = await showDialog<bool>(
+                        context: context,
+                        builder: (dialogContext) => AlertDialog(
+                          backgroundColor: panel,
+                          title: const Text('ROAD PRO sıfırlansın mı?'),
+                          content: const Text('Telsiz bağlantısı kesilecek; geçici konum ve rota bilgileri temizlenecek.'),
+                          actions: [
+                            TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('VAZGEÇ')),
+                            FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('SIFIRLA')),
+                          ],
+                        ),
+                      );
+                      if (ok == true) {
+                        RoadProBus.resetSignal.value++;
+                        RoadProBus.clear();
+                      }
+                    },
+                    icon: const Icon(Icons.refresh, color: yellow),
+                  ),
+                  IconButton(
+                    tooltip: 'Fabrika ayarlarına dön – tüm verileri sil',
+                    onPressed: () async {
+                      final ok = await showDialog<bool>(
+                        context: context,
+                        builder: (dialogContext) => AlertDialog(
+                          backgroundColor: panel,
+                          title: const Text('TÜM VERİLER KALICI OLARAK SİLİNSİN Mİ?'),
+                          content: const Text('Bu işlem kayıtlı tüm uygulama ayarlarını, araç bilgilerini, konum tercihlerini ve genel telsiz kanal/frekans kodunu siler. İşlem geri alınamaz. Uygulama ilk kurulum ekranına döner.'),
+                          actions: [
+                            TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('VAZGEÇ')),
+                            FilledButton(
+                              style: FilledButton.styleFrom(backgroundColor: Colors.green, foregroundColor: Colors.white),
+                              onPressed: () => Navigator.pop(dialogContext, true),
+                              child: const Text('TÜMÜNÜ SİL'),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (ok != true || !mounted) return;
+                      // Önce telsiz/konum akışlarını durdur, ardından cihazdaki kalıcı veriyi temizle.
+                      RoadProBus.resetSignal.value++;
+                      RoadProBus.clear();
+                      await Future<void>.delayed(const Duration(milliseconds: 350));
+                      await RoadProBus.preferences?.clear();
+                      RoadProBus.driverNumber = 1;
+                      RoadProBus.vehicleType = 'car';
+                      RoadProBus.myName = '';
+                      RoadProBus.myIdentity = '';
+                      RoadProBus.selectedGroupCode.value = '';
+                      RoadProBus.groups.value = [];
+                      RoadProBus.locationSharing.value = true;
+                      roadProMapThemeMode.value = 'auto';
+                      roadProNightMap.value = _isNightByLocalTime();
+                      if (!context.mounted) return;
+                      Navigator.of(context).pushAndRemoveUntil(
+                        MaterialPageRoute(builder: (_) => const EntryGate()),
+                        (route) => false,
+                      );
+                    },
+                    icon: const Icon(Icons.delete_forever, color: Colors.greenAccent),
+                  ),
+                  if (!Platform.isIOS) IconButton(
+                    tooltip: 'Uygulamayı kapat',
+                    onPressed: () async {
+                      final ok = await showDialog<bool>(
+                        context: context,
+                        builder: (dialogContext) => AlertDialog(
+                          backgroundColor: panel,
+                          title: const Text('ROAD PRO kapatılsın mı?'),
+                          content: const Text('Telsiz bağlantısı kapatılarak uygulamadan çıkılacak.'),
+                          actions: [
+                            TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('VAZGEÇ')),
+                            FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('KAPAT')),
+                          ],
+                        ),
+                      );
+                      if (ok == true) {
+                        RoadProBus.resetSignal.value++;
+                        await Future<void>.delayed(const Duration(milliseconds: 300));
+                        SystemNavigator.pop();
+                      }
+                    },
+                    icon: const Icon(Icons.power_settings_new, color: Colors.redAccent),
+                  ),
+                ]
+              : const [Padding(padding: EdgeInsets.all(16), child: Icon(Icons.wifi_off, color: muted))],
+        ),
+        body: IndexedStack(index: tab, children: [
+          const RadioScreen(),
+          const MapScreen(),
+          const LiveRadioScreen(),
+          FriendsScreen(onOpenRadio: () => setState(() => tab = 0)),
+          const NeonPhotoScreen(),
+          const SettingsScreen(),
+        ]),
+        bottomNavigationBar: NavigationBar(
+          selectedIndex: tab,
+          onDestinationSelected: (v) => setState(() { tab = v; if (v == 4) RoadProPhotos.unread.value = 0; }),
+          backgroundColor: const Color(0xFF111111),
+          indicatorColor: yellow.withValues(alpha: .18),
+          labelBehavior: NavigationDestinationLabelBehavior.onlyShowSelected,
+          destinations: const [
+            NavigationDestination(
+              icon: Icon(Icons.radio_outlined),
+              selectedIcon: Icon(Icons.radio, color: yellow),
+              label: 'Telsiz',
+            ),
+            NavigationDestination(
+              icon: Icon(Icons.map_outlined),
+              selectedIcon: Icon(Icons.map, color: yellow),
+              label: 'Harita',
+            ),
+            NavigationDestination(
+              icon: Icon(Icons.library_music_outlined),
+              selectedIcon: Icon(Icons.library_music, color: yellow),
+              label: 'Radyo',
+            ),
+            NavigationDestination(
+              icon: Icon(Icons.people_outline),
+              selectedIcon: Icon(Icons.people, color: yellow),
+              label: 'Sürücüler',
+            ),
+            NavigationDestination(
+              icon: _PhotoNavIcon(selected: false),
+              selectedIcon: _PhotoNavIcon(selected: true),
+              label: 'Fotoğraf',
+            ),
+            NavigationDestination(
+              icon: Icon(Icons.settings_outlined),
+              selectedIcon: Icon(Icons.settings, color: yellow),
+              label: 'Ayarlar',
+            ),
+          ],
+        ),
+      );
+}
+
+
+
+
+class _PhotoNavIcon extends StatelessWidget {
+  final bool selected;
+  const _PhotoNavIcon({required this.selected});
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<int>(
+    valueListenable: RoadProPhotos.unread,
+    builder: (context, count, _) => Stack(clipBehavior: Clip.none, children: [
+      Icon(selected ? Icons.photo_camera : Icons.photo_camera_outlined, color: selected ? yellow : null),
+      if (count > 0) Positioned(right: -8, top: -7, child: Container(
+        padding: const EdgeInsets.all(3),
+        constraints: const BoxConstraints(minWidth: 17, minHeight: 17),
+        decoration: const BoxDecoration(color: Colors.red, shape: BoxShape.circle),
+        child: Text(count > 9 ? '9+' : '$count', textAlign: TextAlign.center,
+          style: const TextStyle(color: Colors.white, fontSize: 9, fontWeight: FontWeight.w900)),
+      )),
+    ]),
+  );
+}
+
+class NeonPhotoScreen extends StatefulWidget {
+  const NeonPhotoScreen({super.key});
+
+  @override
+  State<NeonPhotoScreen> createState() => _NeonPhotoScreenState();
+}
+
+class _NeonPhotoScreenState extends State<NeonPhotoScreen> {
+  final ImagePicker _picker = ImagePicker();
+  String? _selectedIdentity;
+  bool _working = false;
+  String? _message;
+
+  Future<File?> _chooseImage(ImageSource source) async {
+    final picked = await _picker.pickImage(source: source, imageQuality: 88);
+    if (picked == null) return null;
+    final dir = await getTemporaryDirectory();
+    final target = '${dir.path}/roadpro_${DateTime.now().microsecondsSinceEpoch}.jpg';
+    final compressed = await FlutterImageCompress.compressAndGetFile(
+      picked.path, target, quality: 68, minWidth: 1600, minHeight: 1600,
+      format: CompressFormat.jpeg,
+    );
+    return File(compressed?.path ?? picked.path);
+  }
+
+  Future<void> _pickAndSend(ImageSource source) async {
+    if (_working) return;
+    if (RoadProBus.room?.localParticipant == null) {
+      setState(() => _message = 'Fotoğraf göndermek için önce konvoya bağlan.');
+      return;
+    }
+    try {
+      final file = await _chooseImage(source);
+      if (file == null || !mounted) return;
+      setState(() { _working = true; _message = 'Fotoğraf sıkıştırılıyor ve gönderiliyor…'; });
+      await RoadProPhotos.send(file, destinationIdentity: _selectedIdentity);
+      if (!mounted) return;
+      setState(() => _message = _selectedIdentity == null ? 'Fotoğraf tüm konvoy üyelerine gönderildi.' : 'Fotoğraf seçilen sürücüye gönderildi.');
+    } catch (e) {
+      if (mounted) setState(() => _message = 'Gönderilemedi: $e');
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
+  Future<void> _share(RoadProPhoto photo) async {
+    try {
+      final box = context.findRenderObject() as RenderBox?;
+      final origin = box != null && box.hasSize ? box.localToGlobal(Offset.zero) & box.size : null;
+      await Share.shareXFiles([XFile(photo.path)], text: 'ROAD PRO • ${photo.sender}', sharePositionOrigin: origin);
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Paylaşım açılamadı: $e')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<List<RoadProPhoto>>(
+      valueListenable: RoadProPhotos.items,
+      builder: (context, photos, _) => ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Container(
+            padding: const EdgeInsets.all(18),
+            decoration: BoxDecoration(
+              color: const Color(0xFF111820),
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: const Color(0xFF00E5FF).withValues(alpha: .55)),
+              boxShadow: [BoxShadow(color: const Color(0xFF00E5FF).withValues(alpha: .10), blurRadius: 18)],
+            ),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Row(children: [
+                Icon(Icons.camera_alt, color: Color(0xFF00E5FF), size: 28),
+                SizedBox(width: 10),
+                Text('NEON PHOTO', style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w900, letterSpacing: 1.4)),
+              ]),
+              const SizedBox(height: 8),
+              const Text('Konvoyla fotoğraf paylaş • Kameradan çek veya galeriden seç', style: TextStyle(color: Colors.white70)),
+              const SizedBox(height: 16),
+              ValueListenableBuilder<Map<String, RoadProPeer>>(
+                valueListenable: RoadProBus.peers,
+                builder: (context, peers, _) {
+                  final valid = peers.keys.toList();
+                  final selected = valid.contains(_selectedIdentity) ? _selectedIdentity : null;
+                  return DropdownButtonFormField<String?>(
+                    value: selected,
+                    dropdownColor: panel,
+                    style: const TextStyle(color: Colors.white),
+                    decoration: InputDecoration(
+                      labelText: 'Gönderilecek kişi',
+                      labelStyle: const TextStyle(color: Colors.white70),
+                      filled: true, fillColor: Colors.black26,
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+                    ),
+                    items: [
+                      const DropdownMenuItem<String?>(value: null, child: Text('Tüm konvoy üyeleri')),
+                      ...peers.entries.map((entry) => DropdownMenuItem<String?>(
+                        value: entry.key, child: Text(entry.value.name),
+                      )),
+                    ],
+                    onChanged: _working ? null : (value) => setState(() => _selectedIdentity = value),
+                  );
+                },
+              ),
+              const SizedBox(height: 14),
+              Row(children: [
+                Expanded(child: FilledButton.icon(
+                  onPressed: _working ? null : () => _pickAndSend(ImageSource.camera),
+                  style: FilledButton.styleFrom(backgroundColor: yellow, foregroundColor: Colors.black, padding: const EdgeInsets.symmetric(vertical: 14)),
+                  icon: const Icon(Icons.camera_alt), label: const Text('FOTOĞRAF ÇEK'),
+                )),
+                const SizedBox(width: 10),
+                Expanded(child: OutlinedButton.icon(
+                  onPressed: _working ? null : () => _pickAndSend(ImageSource.gallery),
+                  style: OutlinedButton.styleFrom(foregroundColor: const Color(0xFF00E5FF), side: const BorderSide(color: Color(0xFF00E5FF)), padding: const EdgeInsets.symmetric(vertical: 14)),
+                  icon: const Icon(Icons.photo_library), label: const Text('GALERİ'),
+                )),
+              ]),
+              if (_working) const Padding(
+                padding: EdgeInsets.only(top: 12),
+                child: LinearProgressIndicator(color: Color(0xFF00E5FF), backgroundColor: Colors.white12),
+              ),
+              if (_message != null) Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: Text(_message!, style: const TextStyle(color: Color(0xFF00E5FF), fontWeight: FontWeight.w600)),
+              ),
+            ]),
+          ),
+          const SizedBox(height: 22),
+          Row(children: [
+            const Expanded(child: Text('FOTOĞRAF GEÇMİŞİ', style: TextStyle(color: yellow, fontWeight: FontWeight.w900, letterSpacing: 1.1))),
+            Text('${photos.length} kayıt', style: const TextStyle(color: muted)),
+          ]),
+          const SizedBox(height: 10),
+          if (photos.isEmpty)
+            Container(
+              padding: const EdgeInsets.all(28),
+              decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(16)),
+              child: const Column(children: [
+                Icon(Icons.photo_library_outlined, size: 42, color: muted),
+                SizedBox(height: 8),
+                Text('Henüz fotoğraf yok', style: TextStyle(color: Colors.white70)),
+                Text('Gönderilen ve alınan fotoğraflar burada görünür.', textAlign: TextAlign.center, style: TextStyle(color: muted, fontSize: 12)),
+              ]),
+            )
+          else
+            ...photos.map((photo) => Container(
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(15), border: Border.all(color: Colors.white10)),
+              child: Row(children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: Image.file(File(photo.path), width: 92, height: 92, fit: BoxFit.cover,
+                    errorBuilder: (_, __, ___) => Container(width: 92, height: 92, color: Colors.black26, child: const Icon(Icons.broken_image, color: muted))),
+                ),
+                const SizedBox(width: 12),
+                Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(photo.sender, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w900)),
+                  const SizedBox(height: 4),
+                  Text(photo.status, style: TextStyle(color: photo.status == 'Alındı' ? Colors.greenAccent : yellow, fontSize: 12, fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 4),
+                  Text('${photo.sentAt.day.toString().padLeft(2, '0')}.${photo.sentAt.month.toString().padLeft(2, '0')}.${photo.sentAt.year}  ${photo.sentAt.hour.toString().padLeft(2, '0')}:${photo.sentAt.minute.toString().padLeft(2, '0')}', style: const TextStyle(color: muted, fontSize: 11)),
+                ])),
+                IconButton(tooltip: 'WhatsApp veya başka uygulamayla paylaş', onPressed: () => _share(photo), icon: const Icon(Icons.share, color: Color(0xFF00E5FF))),
+              ]),
+            )),
+        ],
+      ),
+    );
+  }
+}
+
+
+class LiveRadioScreen extends StatefulWidget {
+  const LiveRadioScreen({super.key});
+
+  @override
+  State<LiveRadioScreen> createState() => _LiveRadioScreenState();
+}
+
+class _LiveRadioScreenState extends State<LiveRadioScreen> {
+  final AudioPlayer _player = AudioPlayer();
+  final TextEditingController _searchController = TextEditingController();
+  StreamSubscription<PlayerState>? _playerStateSubscription;
+  Timer? _searchDebounce;
+  List<Map<String, dynamic>> _stations = [];
+  bool _loading = false;
+  bool _playing = false;
+  bool _worldwide = false;
+  bool _loadingMore = false;
+  int _offset = 0;
+  String? _currentStationId;
+  String _currentStationName = '';
+  String? _error;
+  int _requestId = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _playerStateSubscription = _player.onPlayerStateChanged.listen((state) {
+      if (!mounted) return;
+      setState(() => _playing = state == PlayerState.playing);
+    });
+    RoadProBus.radioDucked.addListener(_applyRadioVolume);
+    _applyRadioVolume();
+    _loadStations();
+  }
+
+  void _applyRadioVolume() {
+    unawaited(_player.setVolume(RoadProBus.radioDucked.value ? .20 : 1.0).catchError((Object _) {}));
+  }
+
+  Future<void> _loadStations({bool loadMore = false}) async {
+    if (!loadMore) _offset = 0;
+    final requestId = ++_requestId;
+    if (!mounted) return;
+    setState(() { _loading = !loadMore; _loadingMore = loadMore; _error = null; });
+    try {
+      final query = <String, String>{
+        'hidebroken': 'true',
+        'order': 'clickcount',
+        'reverse': 'true',
+        'limit': '100',
+        'offset': '$_offset',
+      };
+      if (!_worldwide) query['countrycode'] = 'TR';
+      final term = _searchController.text.trim();
+      if (term.isNotEmpty) query['name'] = term;
+      final uri = Uri.https('de1.api.radio-browser.info', '/json/stations/search', query);
+      final response = await http.get(uri, headers: {
+        'User-Agent': 'ROAD-PRO/0.5 (internet radio directory)',
+        'Accept': 'application/json',
+      }).timeout(const Duration(seconds: 18));
+      if (response.statusCode != 200) throw Exception('Radyo kataloğu yanıtı: ${response.statusCode}');
+      final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+      if (decoded is! List) throw Exception('Radyo kataloğu beklenmeyen yanıt verdi.');
+      final results = decoded.whereType<Map>().map((item) => Map<String, dynamic>.from(item)).where((station) {
+        final name = (station['name'] ?? '').toString().trim();
+        final stream = (station['url_resolved'] ?? station['url'] ?? '').toString().trim();
+        final uri = Uri.tryParse(stream);
+        return name.isNotEmpty && uri != null && (uri.scheme == 'http' || uri.scheme == 'https') && uri.host.isNotEmpty;
+      }).toList();
+      if (!mounted || requestId != _requestId) return;
+      setState(() {
+        if (loadMore) {
+          final known = _stations.map((item) => item['stationuuid']).toSet();
+          _stations = [..._stations, ...results.where((item) => !known.contains(item['stationuuid']))];
+        } else {
+          _stations = results;
+        }
+        _offset += 100;
+        _loading = false;
+        _loadingMore = false;
+      });
+    } catch (e) {
+      if (!mounted || requestId != _requestId) return;
+      setState(() { _loading = false; _loadingMore = false; _error = 'Radyo listesi yüklenemedi. İnternet bağlantısını kontrol edip yeniden deneyin.'; });
+    }
+  }
+
+  Future<void> _playStation(Map<String, dynamic> station) async {
+    final id = (station['stationuuid'] ?? '').toString();
+    if (_currentStationId == id && _playing) {
+      await _player.stop();
+      if (mounted) setState(() { _playing = false; _currentStationId = null; _currentStationName = ''; });
+      return;
+    }
+    final stream = (station['url_resolved'] ?? station['url'] ?? '').toString();
+    final uri = Uri.tryParse(stream);
+    if (uri == null || uri.host.isEmpty || !(uri.scheme == 'http' || uri.scheme == 'https')) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Bu istasyonun yayın adresi geçersiz.')));
+      return;
+    }
+    if (Platform.isIOS && uri.scheme != 'https') {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Bu istasyon güvenli HTTPS yayını sunmuyor. iPhone için başka bir istasyon seçin.')),
+        );
+      }
+      return;
+    }
+    try {
+      await _player.stop();
+      if (mounted) setState(() { _playing = false; _currentStationId = id; _currentStationName = (station['name'] ?? 'Canlı radyo').toString(); });
+      if (id.isNotEmpty) {
+        // Radio-Browser click endpoint updates the public station directory statistics.
+        unawaited(http.get(Uri.https('de1.api.radio-browser.info', '/json/url/$id'), headers: {'User-Agent': 'ROAD-PRO/0.5.22'}).timeout(const Duration(seconds: 8)).catchError((_) => http.Response('', 500)));
+      }
+      await _player.setVolume(RoadProBus.radioDucked.value ? .20 : 1.0);
+      await _player.play(UrlSource(stream));
+      if (mounted) setState(() => _playing = true);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() { _playing = false; _currentStationId = null; });
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Yayın açılamadı. İstasyon yayını kapalı veya bağlantısı değişmiş olabilir.')));
+    }
+  }
+
+  void _onSearchChanged(String _) {
+    _searchDebounce?.cancel();
+    _searchDebounce = Timer(const Duration(milliseconds: 550), () => _loadStations());
+  }
+
+  @override
+  void dispose() {
+    RoadProBus.radioDucked.removeListener(_applyRadioVolume);
+    _searchDebounce?.cancel();
+    _searchController.dispose();
+    _playerStateSubscription?.cancel();
+    _player.dispose();
+    super.dispose();
+  }
+
+  Widget _stationArtwork(Map<String, dynamic> station) {
+    final iconUrl = (station['favicon'] ?? '').toString();
+    return Container(
+      width: 48, height: 48,
+      decoration: BoxDecoration(color: const Color(0xFF292929), borderRadius: BorderRadius.circular(12), border: Border.all(color: yellow.withValues(alpha: .22))),
+      clipBehavior: Clip.antiAlias,
+      child: iconUrl.startsWith('http')
+          ? Image.network(iconUrl, fit: BoxFit.cover, errorBuilder: (_, __, ___) => const Icon(Icons.radio, color: yellow))
+          : const Icon(Icons.radio, color: yellow),
+    );
+  }
+
+  Widget _stationCard(Map<String, dynamic> station) {
+    final id = (station['stationuuid'] ?? '').toString();
+    final name = (station['name'] ?? 'İsimsiz istasyon').toString();
+    final country = (station['country'] ?? 'İnternet radyosu').toString();
+    final codec = (station['codec'] ?? '').toString();
+    final bitrate = (station['bitrate'] ?? '').toString();
+    final active = _currentStationId == id && _playing;
+    final details = [country, if (codec.isNotEmpty) codec.toUpperCase(), if (bitrate.isNotEmpty && bitrate != '0') '$bitrate kbps'].join(' • ');
+    return Container(
+      margin: const EdgeInsets.only(bottom: 9),
+      decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(14), border: Border.all(color: active ? yellow.withValues(alpha: .65) : Colors.white10)),
+      child: ListTile(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        leading: _stationArtwork(station),
+        title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800)),
+        subtitle: Text(details.isEmpty ? 'Canlı internet yayını' : details, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: muted, fontSize: 11)),
+        trailing: IconButton(
+          tooltip: active ? 'Durdur' : 'Dinle',
+          onPressed: () => _playStation(station),
+          style: IconButton.styleFrom(backgroundColor: yellow, foregroundColor: Colors.black),
+          icon: Icon(active ? Icons.stop_rounded : Icons.play_arrow_rounded, size: 27),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => ListView(
+    padding: const EdgeInsets.all(14),
+    children: [
+      Container(
+        padding: const EdgeInsets.all(15),
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(colors: [Color(0xFF28220A), Color(0xFF171717)]),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: yellow.withValues(alpha: .4)),
+        ),
+        child: Row(children: [
+          Container(width: 48, height: 48, decoration: BoxDecoration(color: yellow, borderRadius: BorderRadius.circular(13)), child: const Icon(Icons.graphic_eq, color: Colors.black, size: 30)),
+          const SizedBox(width: 12),
+          const Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('CANLI İNTERNET RADYOLARI', style: TextStyle(color: yellow, fontWeight: FontWeight.w900, letterSpacing: .7)),
+            SizedBox(height: 4),
+            Text('Türkiye ve dünyadan yayınları ROAD PRO içinden dinle.', style: TextStyle(color: Colors.white70, fontSize: 12)),
+          ])),
+          IconButton(onPressed: () => _loadStations(), icon: const Icon(Icons.refresh, color: yellow)),
+        ]),
+      ),
+      const SizedBox(height: 13),
+      TextField(
+        controller: _searchController,
+        onChanged: _onSearchChanged,
+        textInputAction: TextInputAction.search,
+        onSubmitted: (_) => _loadStations(),
+        decoration: InputDecoration(
+          hintText: 'Radyo veya istasyon ara',
+          prefixIcon: const Icon(Icons.search, color: yellow),
+          suffixIcon: _searchController.text.isEmpty ? null : IconButton(onPressed: () { _searchController.clear(); _loadStations(); }, icon: const Icon(Icons.close)),
+          filled: true, fillColor: panel,
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(13), borderSide: BorderSide.none),
+        ),
+      ),
+      const SizedBox(height: 10),
+      Row(children: [
+        Expanded(child: ChoiceChip(label: const Text('TÜRKİYE'), selected: !_worldwide, selectedColor: yellow, labelStyle: TextStyle(color: !_worldwide ? Colors.black : Colors.white, fontWeight: FontWeight.w900), onSelected: (_) { if (_worldwide) setState(() => _worldwide = false); _loadStations(); })),
+        const SizedBox(width: 8),
+        Expanded(child: ChoiceChip(label: const Text('DÜNYA'), selected: _worldwide, selectedColor: yellow, labelStyle: TextStyle(color: _worldwide ? Colors.black : Colors.white, fontWeight: FontWeight.w900), onSelected: (_) { if (!_worldwide) setState(() => _worldwide = true); _loadStations(); })),
+      ]),
+      const SizedBox(height: 12),
+      if (_currentStationId != null)
+        Container(
+          margin: const EdgeInsets.only(bottom: 12), padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(color: const Color(0xFF28220A), borderRadius: BorderRadius.circular(13), border: Border.all(color: yellow.withValues(alpha: .45))),
+          child: Row(children: [
+            Icon(_playing ? Icons.equalizer : Icons.pause_circle_outline, color: yellow), const SizedBox(width: 9),
+            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [const Text('ŞİMDİ ÇALIYOR', style: TextStyle(color: yellow, fontSize: 10, fontWeight: FontWeight.w900)), Text(_currentStationName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w800))])),
+            IconButton(onPressed: () async { await _player.stop(); if (mounted) setState(() { _playing = false; _currentStationId = null; _currentStationName = ''; }); }, icon: const Icon(Icons.stop_circle, color: yellow, size: 30)),
+          ]),
+        ),
+      Row(children: [const Expanded(child: Text('CANLI YAYINLAR', style: TextStyle(color: yellow, fontWeight: FontWeight.w900, letterSpacing: .8))), Text('${_stations.length} istasyon', style: const TextStyle(color: muted, fontSize: 11))]),
+      const SizedBox(height: 9),
+      if (_loading) const Padding(padding: EdgeInsets.all(28), child: Center(child: CircularProgressIndicator(color: yellow))),
+      if (_error != null) Container(padding: const EdgeInsets.all(16), decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(12)), child: Column(children: [Text(_error!, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white70)), const SizedBox(height: 8), OutlinedButton.icon(onPressed: _loadStations, icon: const Icon(Icons.refresh), label: const Text('TEKRAR DENE'))])),
+      if (!_loading && _error == null && _stations.isEmpty) const Padding(padding: EdgeInsets.all(22), child: Text('Bu aramada istasyon bulunamadı.', textAlign: TextAlign.center, style: TextStyle(color: muted))),
+      if (!_loading && _error == null) ..._stations.map(_stationCard),
+      if (!_loading && _error == null && _stations.length >= 100) Padding(
+        padding: const EdgeInsets.only(top: 4, bottom: 10),
+        child: OutlinedButton.icon(
+          onPressed: _loadingMore ? null : () => _loadStations(loadMore: true),
+          icon: _loadingMore ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: yellow)) : const Icon(Icons.expand_more),
+          label: Text(_loadingMore ? 'YÜKLENİYOR...' : 'DAHA FAZLA İSTASYON YÜKLE'),
+          style: OutlinedButton.styleFrom(foregroundColor: yellow, side: BorderSide(color: yellow.withValues(alpha: .5))),
+        ),
+      ),
+      const SizedBox(height: 8),
+      const Text('Radyo listesi Radio Browser topluluk kataloğundan alınır. Katalogda bulunan istasyonlar aranabilir; yayınların erişilebilirliği ve yayın hakları istasyon sağlayıcısına bağlıdır.', style: TextStyle(color: muted, fontSize: 10)),
+    ],
+  );
+}
+
+class RadioScreen extends StatefulWidget {
+  const RadioScreen({super.key});
+
+  @override
+  State<RadioScreen> createState() => _RadioScreenState();
+}
+
+class _RadioScreenState extends State<RadioScreen> {
+  Room? _room;
+  bool _connecting = false;
+  bool _connected = false;
+  bool _talking = false;
+  bool _reconnecting = false;
+  bool _wantConnection = false;
+  int _talkIntent = 0;
+  int _retryCount = 0;
+  String? _retryGroupCode;
+  Future<void> _talkQueue = Future<void>.value();
+  Timer? _reconnectTimer;
+  final AudioPlayer _ringPlayer = AudioPlayer();
+  bool _incomingDialogOpen = false;
+  final TextEditingController _nameController =
+      TextEditingController(text: 'Surucu-1');
+  final TextEditingController _groupController =
+      TextEditingController(text: RoadProBus.selectedGroupCode.value);
+  dynamic _roomListener;
+  StreamSubscription<Position>? _positionSubscription;
+  Timer? _locationHeartbeatTimer;
+  String get _roomName => 'roadpro-${_groupController.text.trim().toLowerCase().replaceAll(RegExp(r'[^a-z0-9-]'), '')}';
+
+  @override
+  void initState() {
+    super.initState();
+    RoadProBus.talkAction = _setTalking;
+    RoadProBus.noticeAction = _broadcastConvoyNotice;
+    RoadProBus.resetSignal.addListener(_handleResetSignal);
+    RoadProBus.connectGroupRequest.addListener(_handleConnectGroupRequest);
+    RoadProBus.selectedGroupCode.addListener(_syncSelectedGroupCode);
+    RoadProBus.locationSharing.addListener(_onLocationSharingChanged);
+    RoadProBus.incomingCall.addListener(_handleIncomingCall);
+    RoadProBus.incomingCallCancel.addListener(_handleIncomingCallCancel);
+    RoadProBus.incomingConvoyNotice.addListener(_handleIncomingConvoyNotice);
+    unawaited(_ringPlayer.setReleaseMode(ReleaseMode.loop));
+  }
+
+  Future<void> _handleConnectGroupRequest() async {
+    final requestedCode = RoadProBus.selectedGroupCode.value.trim();
+    if (requestedCode.isEmpty || _connecting) return;
+    if (_connected) {
+      if (_groupController.text.trim() == requestedCode) return;
+      await _disconnect();
+    }
+    if (!mounted) return;
+    _groupController.text = requestedCode;
+    setState(() {});
+    await _connect();
+  }
+
+  void _syncSelectedGroupCode() {
+    if (!_connected && !_connecting && mounted) {
+      _groupController.text = RoadProBus.selectedGroupCode.value;
+      setState(() {});
+    }
+  }
+
+  Future<void> _connectToGroup(RoadProGroup group) async {
+    final code = group.code.trim();
+    if (code.isEmpty || _connecting) return;
+    if (_connected) {
+      if (_groupController.text.trim() == code) return;
+      await _disconnect();
+    }
+    if (!mounted) return;
+    RoadProBus.selectedGroupCode.value = code;
+    _groupController.text = code;
+    setState(() {});
+    await _connect();
+  }
+
+  void _onLocationSharingChanged() {
+    if (!RoadProBus.locationSharing.value) {
+      _positionSubscription?.cancel();
+      _positionSubscription = null;
+      _locationHeartbeatTimer?.cancel();
+      _locationHeartbeatTimer = null;
+      RoadProBus.myPosition = null;
+      RoadProBus.peers.value = Map<String, RoadProPeer>.from(RoadProBus.peers.value);
+    } else if (_connected && _room != null) {
+      unawaited(_startLocationSharing());
+    }
+  }
+
+  void _handleResetSignal() {
+    _wantConnection = false;
+    _reconnectTimer?.cancel();
+    _retryCount = 0;
+    _retryGroupCode = null;
+    RoadProBus.connectionStatus.value = 'BAĞLI DEĞİL';
+    if (_connected || _room != null) {
+      unawaited(_disconnect());
+    }
+  }
+
+  Future<void> _connect() async {
+    if (_connecting || _connected) return;
+    _wantConnection = true;
+    _reconnectTimer?.cancel();
+    final requestedCode = _groupController.text.trim();
+    _retryGroupCode = requestedCode;
+    final requestedRoom = _roomName;
+    RoadProBus.connectionStatus.value = 'BAĞLANIYOR';
+    RoadProBus.selectedGroupCode.value = _groupController.text.trim();
+    setState(() {
+      _connecting = true;
+    });
+
+    Room? candidate;
+    try {
+      final enteredName = _nameController.text.trim();
+      final participantName = enteredName.isEmpty
+          ? 'ROAD PRO ${DateTime.now().millisecondsSinceEpoch % 10000}'
+          : enteredName;
+      final identityBase = enteredName.isEmpty
+          ? 'roadpro'
+          : enteredName.toLowerCase().replaceAll(RegExp(r'[^a-z0-9-]'), '-');
+      final participantIdentity =
+          '$identityBase-${DateTime.now().millisecondsSinceEpoch}';
+
+      final response = await http.post(
+        Uri.parse('https://cloud-api.livekit.io/api/v2/sandbox/connection-details'),
+        headers: {
+          'X-Sandbox-ID': liveKitTokenServerId,
+          'Content-Type': 'application/json',
+        },
+        body: jsonEncode({
+          'room_name': requestedRoom,
+          'participant_identity': participantIdentity,
+          'participant_name': participantName,
+        }),
+      ).timeout(const Duration(seconds: 20));
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw Exception('Token sunucusu yanıtı: ${response.statusCode}');
+      }
+
+      final data = jsonDecode(response.body) as Map<String, dynamic>;
+      final serverUrl =
+          (data['serverUrl'] ?? data['server_url'])?.toString();
+      final token =
+          (data['participantToken'] ?? data['participant_token'])?.toString();
+      if (serverUrl == null || token == null) {
+        throw Exception('Sunucu bağlantı bilgileri alınamadı.');
+      }
+
+      final room = Room();
+      candidate = room;
+      await room.connect(serverUrl, token);
+      // Bağlanan cihaz, odadaki mevcut katılımcı sayısına göre sıradaki çağrı adını alır.
+      // Eski 'Sürücü 1' kilidi kullanılmaz; böylece her yeni katılımcı farklı isim alır.
+      RoadProBus.driverNumber = room.remoteParticipants.length + 1;
+      await RoadProBus.preferences?.setInt('roadpro_driver_number', RoadProBus.driverNumber);
+      await RoadProBus.preferences?.remove('roadpro_driver_number_locked');
+      await room.localParticipant?.setMicrophoneEnabled(false);
+      if (!mounted || !_wantConnection) {
+        await room.disconnect();
+        if (mounted) setState(() => _connecting = false);
+        return;
+      }
+      _room = room;
+      _roomListener = room.createListener()
+        ..on<DataReceivedEvent>(_onDataReceived)
+        ..on<RoomReconnectingEvent>((_) => _onRoomReconnecting(room))
+        ..on<RoomReconnectedEvent>((_) => _onRoomReconnected(room))
+        ..on<RoomDisconnectedEvent>((_) => unawaited(_onRoomDisconnected(room)))
+        ..on<ActiveSpeakersChangedEvent>((event) {
+          if (identical(_room, room)) {
+            RoadProBus.setSpeakersActive(event.speakers.isNotEmpty);
+          }
+        });
+      RoadProBus.room = room;
+      RoadProBus.activeRoomName = requestedRoom;
+      RoadProBus.radioReady.value = true;
+      RoadProBus.connectionStatus.value = 'KONVOY BAĞLI';
+      _retryCount = 0;
+      _roomConnectionNotifier.value = room;
+      RoadProBus.myName = roadProCallsignFor(RoadProBus.driverNumber);
+      RoadProBus.myIdentity = participantIdentity;
+      // Sesli telsiz bağlantısı konum iznine bağlı değildir.
+      // Konum paylaşımı kullanıcı izin verdiğinde ayrıca başlatılır.
+      if (RoadProBus.locationSharing.value) {
+        // GPS izni telsiz bağlantısını engellemez; izin ayrı olarak istenir.
+        unawaited(_startLocationSharing());
+      }
+
+      if (!mounted) {
+        await room.disconnect();
+        return;
+      }
+      setState(() {
+        _room = room;
+        _connected = true;
+        _connecting = false;
+        _reconnecting = false;
+      });
+    } catch (e) {
+      if (candidate != null) {
+        if (identical(_room, candidate)) {
+          await _disconnect(automatic: true);
+        } else {
+          try { await candidate.disconnect(); } catch (_) {}
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _connecting = false;
+        _connected = false;
+      });
+      RoadProBus.radioReady.value = false;
+      RoadProBus.connectionStatus.value = 'BAĞLANTI YOK';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Bağlantı kurulamadı: $e')),
+      );
+      if (_retryCount > 0) _scheduleReconnect();
+    }
+  }
+
+  void _onRoomReconnecting(Room room) {
+    if (!mounted || !identical(_room, room)) return;
+    RoadProBus.radioReady.value = false;
+    RoadProBus.connectionStatus.value = 'YENİDEN BAĞLANIYOR';
+    RoadProBus.setSpeakersActive(false);
+    unawaited(_setTalking(false));
+    setState(() => _reconnecting = true);
+  }
+
+  void _onRoomReconnected(Room room) {
+    if (!mounted || !identical(_room, room)) return;
+    unawaited(_setTalking(false));
+    RoadProBus.radioReady.value = true;
+    RoadProBus.connectionStatus.value = 'KONVOY BAĞLI';
+    setState(() => _reconnecting = false);
+  }
+
+  Future<void> _onRoomDisconnected(Room room) async {
+    if (!mounted || !identical(_room, room)) return;
+    await _disconnect(automatic: true);
+    if (mounted && _wantConnection) _scheduleReconnect();
+  }
+
+  void _scheduleReconnect() {
+    if (!_wantConnection || !mounted || _connected || _connecting) return;
+    if (_retryCount >= 4) {
+      RoadProBus.connectionStatus.value = 'BAĞLANTI YOK · TEKRAR DENE';
+      return;
+    }
+    _retryCount++;
+    RoadProBus.connectionStatus.value = 'YENİDEN BAĞLANIYOR';
+    _reconnectTimer?.cancel();
+    _reconnectTimer = Timer(Duration(seconds: 5 * _retryCount), () {
+      if (mounted && _wantConnection && !_connected && !_connecting) {
+        if (_groupController.text.trim() != _retryGroupCode) {
+          _wantConnection = false;
+          _retryCount = 0;
+          RoadProBus.connectionStatus.value = 'BAĞLI DEĞİL';
+          return;
+        }
+        unawaited(_connect());
+      }
+    });
+  }
+
+  void _onDataReceived(DataReceivedEvent event) {
+    try {
+      final data = jsonDecode(utf8.decode(event.data)) as Map<String, dynamic>;
+      if (event.topic == 'roadpro-convoy-notice') {
+        final senderIdentity = event.participant?.identity;
+        if (senderIdentity == _room?.localParticipant?.identity) return;
+        RoadProBus.incomingConvoyNotice.value = {
+          'sender': data['sender']?.toString() ?? 'Konvoy sürücüsü',
+          'status': data['status']?.toString() ?? 'MOLA',
+        };
+        return;
+      }
+      if (event.topic == 'roadpro-call') {
+        final target = data['target']?.toString();
+        final action = data['action']?.toString() ?? 'call';
+        if (target == RoadProBus.myIdentity && action == 'cancel') {
+          RoadProBus.incomingCall.value = null;
+          RoadProBus.incomingCallCancel.value++;
+        } else if (target == RoadProBus.myIdentity && action == 'call') {
+          RoadProBus.incomingCall.value = data['caller']?.toString() ?? 'Bir konvoy sürücüsü';
+        }
+        return;
+      }
+      if (event.topic == 'roadpro-photo') {
+        unawaited(RoadProPhotos.handlePacket(data));
+        return;
+      }
+      if (event.topic == 'roadpro-route') {
+        RoadProBus.routeTarget.value = RoadProRouteTarget(
+          data['name']?.toString() ?? 'Konvoy hedefi',
+          (data['lat'] as num).toDouble(),
+          (data['lng'] as num).toDouble(),
+        );
+        return;
+      }
+      if (event.topic != 'roadpro-location') return;
+      final id = event.participant?.identity ?? data['id']?.toString() ?? 'unknown';
+      if (id == _room?.localParticipant?.identity) return;
+      final peer = RoadProPeer(
+        data['name']?.toString() ?? id,
+        (data['lat'] as num).toDouble(),
+        (data['lng'] as num).toDouble(),
+        DateTime.now(),
+        vehicleType: data['vehicleType']?.toString() == 'motorcycle' ? 'motorcycle' : 'car',
+        driverNumber: (data['driverNumber'] as num?)?.toInt() ?? 0,
+      );
+      final updated = Map<String, RoadProPeer>.from(RoadProBus.peers.value)..[id] = peer;
+      RoadProBus.peers.value = updated;
+    } catch (_) {}
+  }
+
+  void _handleIncomingConvoyNotice() {
+    final notice = RoadProBus.incomingConvoyNotice.value;
+    if (!mounted || notice == null) return;
+    RoadProBus.incomingConvoyNotice.value = null;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      builder: (_) => _ConvoyNoticeDialog(
+        sender: notice['sender'] ?? 'Konvoy sürücüsü',
+        status: notice['status'] ?? 'MOLA',
+      ),
+    );
+  }
+
+  Future<void> _broadcastConvoyNotice(String status) async {
+    if (!RoadProBus.radioReady.value || !_connected || _room?.localParticipant == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Bildirim göndermek için önce konvoy grubuna bağlan.')),
+      );
+      return;
+    }
+    try {
+      await _room!.localParticipant!.publishData(
+        utf8.encode(jsonEncode({
+          'sender': RoadProBus.myName.isEmpty ? _nameController.text.trim() : RoadProBus.myName,
+          'status': status,
+          'sentAt': DateTime.now().toIso8601String(),
+        })),
+        reliable: true,
+        topic: 'roadpro-convoy-notice',
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('${status == 'ACİL' ? 'SESLİ UYARI' : status} bildirimi konvoy sürücülerine gönderildi.')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Bildirim gönderilemedi: $e')),
+        );
+      }
+    }
+  }
+
+  void _handleIncomingCallCancel() {
+    if (!_incomingDialogOpen || !mounted) return;
+    unawaited(_ringPlayer.stop());
+    Navigator.of(context, rootNavigator: true).maybePop();
+    _incomingDialogOpen = false;
+  }
+
+  void _handleIncomingCall() {
+    final caller = RoadProBus.incomingCall.value;
+    if (caller == null || !mounted || _incomingDialogOpen) return;
+    _incomingDialogOpen = true;
+    unawaited(_ringPlayer.play(AssetSource('sounds/roadpro_ring.wav')));
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) => AlertDialog(
+          backgroundColor: panel,
+          title: const Row(children: [Icon(Icons.phone_in_talk, color: yellow), SizedBox(width: 10), Text('SÜRÜCÜ ÇAĞRISI')]),
+          content: Text('$caller seni çağırıyor.', style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
+          actions: [FilledButton.icon(
+            onPressed: () => Navigator.pop(dialogContext),
+            style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700, foregroundColor: Colors.white),
+            icon: const Icon(Icons.call_end), label: const Text('ZİLİ DURDUR'),
+          )],
+        ),
+      );
+      await _ringPlayer.stop();
+      RoadProBus.incomingCall.value = null;
+      _incomingDialogOpen = false;
+    });
+  }
+
+  Future<void> _cancelCallDriver(String identity, String name) async {
+    if (!_connected || _room?.localParticipant == null) return;
+    try {
+      await _room!.localParticipant!.publishData(
+        utf8.encode(jsonEncode({'target': identity, 'caller': RoadProBus.myName, 'action': 'cancel'})),
+        reliable: true, topic: 'roadpro-call',
+      );
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$name için çağrı iptal edildi.')));
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('İptal gönderilemedi: $e')));
+    }
+  }
+
+  Future<void> _callDriver(String identity, String name) async {
+    if (!_connected || _room?.localParticipant == null) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Önce konvoy grubuna bağlan.')));
+      return;
+    }
+    try {
+      await _room!.localParticipant!.publishData(
+        utf8.encode(jsonEncode({'target': identity, 'caller': RoadProBus.myName, 'sentAt': DateTime.now().toIso8601String()})),
+        reliable: true,
+        topic: 'roadpro-call',
+      );
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$name çağrılıyor.')));
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Çağrı gönderilemedi: $e')));
+    }
+  }
+
+  Future<void> _startLocationSharing({bool requestPermission = true}) async {
+    if (!RoadProBus.locationSharing.value) return;
+
+    var permission = await Geolocator.checkPermission();
+    if (requestPermission && permission == LocationPermission.denied) {
+      permission = await Geolocator.requestPermission();
+    }
+    if (permission == LocationPermission.denied ||
+        permission == LocationPermission.deniedForever) {
+      return;
+    }
+
+    final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+    if (!serviceEnabled) return;
+
+    Future<void> publishPosition(Position position) async {
+      if (!RoadProBus.locationSharing.value || _room?.localParticipant == null) return;
+      try {
+        await _room!.localParticipant!.publishData(
+          utf8.encode(jsonEncode({
+            'name': RoadProBus.myName,
+            'vehicleType': RoadProBus.vehicleType,
+            'driverNumber': RoadProBus.driverNumber,
+            'lat': position.latitude,
+            'lng': position.longitude,
+            'time': DateTime.now().toIso8601String(),
+          })),
+          reliable: false,
+          topic: 'roadpro-location',
+        );
+      } catch (_) {}
+    }
+
+    await _positionSubscription?.cancel();
+    _positionSubscription = Geolocator.getPositionStream(
+      locationSettings: const LocationSettings(
+        accuracy: LocationAccuracy.high,
+        distanceFilter: 5,
+      ),
+    ).listen((position) {
+      if (!RoadProBus.locationSharing.value) return;
+      RoadProBus.myPosition = position;
+      // Harita ve mesafe listesi kendi GPS konumumuz değişince de yenilenir.
+      RoadProBus.peers.value = Map<String, RoadProPeer>.from(RoadProBus.peers.value);
+      unawaited(publishPosition(position));
+    });
+
+    try {
+      final current = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(accuracy: LocationAccuracy.high),
+      );
+      RoadProBus.myPosition = current;
+      RoadProBus.peers.value = Map<String, RoadProPeer>.from(RoadProBus.peers.value);
+      await publishPosition(current);
+
+      // Araç sabit dursa bile diğer sürücüler konumunun güncel olduğunu görür.
+      _locationHeartbeatTimer?.cancel();
+      _locationHeartbeatTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+        final latest = RoadProBus.myPosition;
+        if (latest != null && RoadProBus.locationSharing.value) {
+          unawaited(publishPosition(latest));
+        }
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _disconnect({bool automatic = false}) async {
+    if (!automatic) {
+      _wantConnection = false;
+      _retryCount = 0;
+      _retryGroupCode = null;
+      _reconnectTimer?.cancel();
+    }
+    _talkIntent++;
+    final room = _room;
+    _room = null;
+    RoadProBus.radioReady.value = false;
+    RoadProBus.transmitting.value = false;
+    RoadProBus.updateRadioDuck();
+    _roomListener?.dispose();
+    _roomListener = null;
+    RoadProBus.clear(preserveRoute: automatic);
+    await _positionSubscription?.cancel();
+    _positionSubscription = null;
+    _locationHeartbeatTimer?.cancel();
+    _locationHeartbeatTimer = null;
+    try { await room?.localParticipant?.setMicrophoneEnabled(false); } catch (_) {}
+    try { await room?.disconnect(); } catch (_) {}
+    if (!mounted) return;
+    setState(() {
+      _connected = false;
+      _talking = false;
+      _reconnecting = false;
+    });
+  }
+
+  Future<void> _setTalking(bool value) {
+    final room = _room;
+    if (room == null || (value && (!RoadProBus.radioReady.value || !_connected))) {
+      return Future<void>.value();
+    }
+    final intent = ++_talkIntent;
+    _talkQueue = _talkQueue.then<void>((_) async {
+      if (!mounted || !identical(_room, room) || intent != _talkIntent) return;
+      if (value && !RoadProBus.radioReady.value) return;
+      try {
+        await room.localParticipant?.setMicrophoneEnabled(value);
+        if (!mounted || !identical(_room, room)) return;
+        // A release received during the async microphone request must win.
+        if (intent != _talkIntent) {
+          if (value) await room.localParticipant?.setMicrophoneEnabled(false);
+          return;
+        }
+        setState(() => _talking = value);
+        RoadProBus.transmitting.value = value;
+        RoadProBus.updateRadioDuck();
+      } catch (e) {
+        if (!mounted || !identical(_room, room)) return;
+        // If muting cannot be confirmed, close the room instead of
+        // leaving an unintentionally open microphone.
+        try {
+          await room.localParticipant?.setMicrophoneEnabled(false);
+        } catch (_) {
+          await _disconnect();
+        }
+        if (!mounted) return;
+        RoadProBus.transmitting.value = false;
+        RoadProBus.updateRadioDuck();
+        setState(() => _talking = false);
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Mikrofon işlemi başarısız: $e')));
+      }
+    });
+    return _talkQueue;
+  }
+
+  @override
+  void dispose() {
+    _wantConnection = false;
+    _reconnectTimer?.cancel();
+    _talkIntent++;
+    RoadProBus.talkAction = null;
+    RoadProBus.noticeAction = null;
+    RoadProBus.resetSignal.removeListener(_handleResetSignal);
+    RoadProBus.connectGroupRequest.removeListener(_handleConnectGroupRequest);
+    RoadProBus.selectedGroupCode.removeListener(_syncSelectedGroupCode);
+    RoadProBus.locationSharing.removeListener(_onLocationSharingChanged);
+    RoadProBus.incomingCall.removeListener(_handleIncomingCall);
+    RoadProBus.incomingCallCancel.removeListener(_handleIncomingCallCancel);
+    RoadProBus.incomingConvoyNotice.removeListener(_handleIncomingConvoyNotice);
+    unawaited(_ringPlayer.stop());
+    unawaited(_ringPlayer.dispose());
+    _nameController.dispose();
+    _groupController.dispose();
+    _positionSubscription?.cancel();
+    _locationHeartbeatTimer?.cancel();
+    _roomListener?.dispose();
+    RoadProBus.clear();
+    _room?.disconnect();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ListView(
+        padding: const EdgeInsets.all(18),
+        children: [
+          const Header('ROAD PRO TELSİZ KANALI'),
+          const SizedBox(height: 12),
+          ValueListenableBuilder<List<RoadProGroup>>(
+            valueListenable: RoadProBus.groups,
+            builder: (context, groups, _) {
+              final visibleGroups = groups;
+              return Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: panel,
+                  borderRadius: BorderRadius.circular(17),
+                  border: Border.all(color: yellow.withValues(alpha: .4)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Row(children: [
+                      Icon(Icons.groups, color: yellow, size: 27),
+                      SizedBox(width: 10),
+                      Expanded(child: Text('GRUPLARIM', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w900))),
+                      Icon(Icons.wifi_tethering, color: yellow),
+                    ]),
+                    const SizedBox(height: 10),
+                    ...visibleGroups.map((group) {
+                      final selected = RoadProBus.selectedGroupCode.value == group.code;
+                      return Container(
+                        margin: const EdgeInsets.only(top: 7),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                        decoration: BoxDecoration(
+                          color: selected ? yellow.withValues(alpha: .08) : Colors.white.withValues(alpha: .035),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: selected ? yellow.withValues(alpha: .55) : Colors.white12),
+                        ),
+                        child: Row(children: [
+                          Expanded(child: InkWell(
+                            onTap: () => _connectToGroup(group),
+                            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                              Text(group.name, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 14)),
+                              if (selected) const Text('SEÇİLİ GRUP', style: TextStyle(color: yellow, fontSize: 9, fontWeight: FontWeight.w800)),
+                            ]),
+                          )),
+                          const SizedBox(width: 8),
+                          OutlinedButton.icon(
+                            onPressed: () async {
+                              if (!_connected && !_connecting) RoadProBus.selectedGroupCode.value = group.code;
+                              await Clipboard.setData(ClipboardData(text: group.code));
+                              if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Konvoy grup kodu kopyalandı.')));
+                            },
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: yellow,
+                              side: const BorderSide(color: yellow),
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                              visualDensity: VisualDensity.compact,
+                            ),
+                            icon: const Icon(Icons.copy, size: 15),
+                            label: const Text('KODU KOPYALA', style: TextStyle(fontSize: 10, fontWeight: FontWeight.w800)),
+                          ),
+                        ]),
+                      );
+                    }),
+                  ],
+                ),
+              );
+            },
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              onPressed: _connecting ? null : (_connected ? _disconnect : _connect),
+              style: FilledButton.styleFrom(
+                backgroundColor: _connected ? Colors.red.shade700 : yellow,
+                foregroundColor: _connected ? Colors.white : Colors.black,
+                padding: const EdgeInsets.all(15),
+              ),
+              icon: Icon(_connected ? Icons.link_off : Icons.wifi),
+              label: Text(
+                _connecting ? 'BAĞLANIYOR...' : (_connected ? 'BAĞLANTIYI KES' : 'TELSİZE BAĞLAN'),
+                style: const TextStyle(fontWeight: FontWeight.w900),
+              ),
+            ),
+          ),
+          const SizedBox(height: 28),
+          Center(
+            child: Column(children: [
+              Text(
+                _talking ? 'KONUŞUYORSUN' : 'BASILI TUT VE KONUŞ',
+                style: TextStyle(color: _talking ? yellow : Colors.white, fontWeight: FontWeight.w900, letterSpacing: 1.2),
+              ),
+              const SizedBox(height: 20),
+              RoadProHoldToTalk(
+                enabled: _connected && !_reconnecting,
+                onHold: (held) => unawaited(_setTalking(held)),
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 120),
+                  width: 205,
+                  height: 205,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: _connected ? yellow : Colors.grey.shade700,
+                    border: Border.all(color: Colors.white24, width: 5),
+                    boxShadow: [
+                      BoxShadow(color: yellow.withValues(alpha: _talking ? .35 : .12), blurRadius: 25, spreadRadius: 3),
+                    ],
+                  ),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(Icons.mic, color: _connected ? Colors.black : Colors.white54, size: 58),
+                      const SizedBox(height: 8),
+                      Text(_talking ? 'KONUŞUYORSUN' : 'BAS-KONUŞ',
+                        style: TextStyle(color: _connected ? Colors.black : Colors.white54, fontWeight: FontWeight.w900, fontSize: 16)),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Text(_connected ? 'Konuşmak için düğmeye basılı tut' : 'Önce telsize bağlan',
+                style: const TextStyle(color: muted, fontSize: 12)),
+            ]),
+          ),
+          const SizedBox(height: 25),
+          const Header('BAĞLANTI DURUMU'),
+          const SizedBox(height: 8),
+          Row(children: [
+            Expanded(child: _CompactStatusCard(
+              icon: _connected ? Icons.wifi : Icons.wifi_off,
+              title: 'BAĞLANTI',
+              value: _reconnecting ? 'Yeniden bağlanıyor' : (_connected ? 'Bağlı' : (_connecting ? 'Bağlanıyor' : 'Kapalı')),
+              color: _connected ? Colors.greenAccent : muted,
+            )),
+            const SizedBox(width: 6),
+            Expanded(child: _CompactStatusCard(
+              icon: Icons.graphic_eq,
+              title: 'LIVEKIT SES',
+              value: _connected ? 'Aktif' : 'Bekliyor',
+              color: _connected ? Colors.greenAccent : muted,
+            )),
+            const SizedBox(width: 6),
+            const Expanded(child: _CompactStatusCard(
+              icon: Icons.lock_outline,
+              title: 'SES GÜVENLİĞİ',
+              value: 'Aktarım şifreli',
+              color: yellow,
+            )),
+          ]),
+          const Padding(
+            padding: EdgeInsets.only(top: 6),
+            child: Text('Ses aktarımı LiveKit tarafından şifrelenir. Grup anahtarlı uçtan uca şifreleme henüz etkin değildir.', style: TextStyle(color: muted, fontSize: 10)),
+          ),
+          const SizedBox(height: 8),
+          const SizedBox(height: 16),
+          const Header('KONVOY SÜRÜCÜLERİ · ÇAĞIR'),
+          const SizedBox(height: 7),
+          ValueListenableBuilder<Map<String, RoadProPeer>>(
+            valueListenable: RoadProBus.peers,
+            builder: (context, peers, _) {
+              if (peers.isEmpty) return const Text('Çağırabileceğin başka sürücü henüz bağlı değil.', style: TextStyle(color: muted, fontSize: 12));
+              return Column(children: peers.entries.map((entry) => Container(
+                margin: const EdgeInsets.only(bottom: 7), padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(12)),
+                child: Row(children: [
+                  const Icon(Icons.directions_car_filled, color: yellow), const SizedBox(width: 10),
+                  Expanded(child: Text(entry.value.name, style: const TextStyle(fontWeight: FontWeight.w800))),
+                  FilledButton.icon(
+                    onPressed: _connected ? () => _callDriver(entry.key, entry.value.name) : null,
+                    style: FilledButton.styleFrom(backgroundColor: yellow, foregroundColor: Colors.black, visualDensity: VisualDensity.compact),
+                    icon: const Icon(Icons.phone, size: 16), label: const Text('ÇAĞIR'),
+                  ),
+                  const SizedBox(width: 5),
+                  OutlinedButton(
+                    onPressed: _connected ? () => _cancelCallDriver(entry.key, entry.value.name) : null,
+                    style: OutlinedButton.styleFrom(foregroundColor: Colors.redAccent, side: const BorderSide(color: Colors.redAccent), visualDensity: VisualDensity.compact, padding: const EdgeInsets.symmetric(horizontal: 9)),
+                    child: const Text('İPTAL ET', style: TextStyle(fontSize: 10, fontWeight: FontWeight.w900)),
+                  ),
+                ]),
+              )).toList());
+            },
+          ),
+          const SizedBox(height: 10),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: panel,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: Colors.white12),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('KONVOY HIZLI BİLDİRİMLERİ',
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w900)),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(child: _ConvoyNoticeButton(
+                      label: 'BENZİN', icon: Icons.local_gas_station,
+                      color: const Color(0xFFD99A12),
+                      onPressed: _connected && !_reconnecting ? () => _broadcastConvoyNotice('BENZİN') : null,
+                    )),
+                    const SizedBox(width: 8),
+                    Expanded(child: _ConvoyNoticeButton(
+                      label: 'YEMEK', icon: Icons.restaurant,
+                      color: const Color(0xFF238451),
+                      onPressed: _connected && !_reconnecting ? () => _broadcastConvoyNotice('YEMEK') : null,
+                    )),
+                    const SizedBox(width: 8),
+                    Expanded(child: _ConvoyNoticeButton(
+                      label: 'MOLA', icon: Icons.coffee,
+                      color: const Color(0xFF287BC2),
+                      onPressed: _connected && !_reconnecting ? () => _broadcastConvoyNotice('MOLA') : null,
+                    )),
+                    const SizedBox(width: 8),
+                    Expanded(child: _ConvoyNoticeButton(
+                      label: 'SESLİ UYARI', icon: Icons.volume_up,
+                      color: const Color(0xFFD32F2F),
+                      onPressed: _connected && !_reconnecting ? () => _broadcastConvoyNotice('ACİL') : null,
+                    )),
+                  ],
+                ),
+                const SizedBox(height: 9),
+                const Text('Seçtiğin bildirim aynı konvoy grubundaki diğer sürücülere gönderilir.',
+                  style: TextStyle(color: muted, fontSize: 11)),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          const Text(
+            'Test sürümü: Geliştirme token sunucusu kullanılır. Bu sunucu üretim için güvenli değildir. Tek konuşmacı kilidi ve grup üyelik yetkilendirmesi henüz sunucu tarafında uygulanmamıştır.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: muted, fontSize: 11, height: 1.4),
+          ),
+        ],
+      );
+}
+
+class _ConvoyNoticeButton extends StatelessWidget {
+  final String label;
+  final IconData icon;
+  final Color color;
+  final VoidCallback? onPressed;
+  const _ConvoyNoticeButton({
+    required this.label, required this.icon, required this.color, required this.onPressed,
+  });
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    height: 82,
+    child: FilledButton(
+      onPressed: onPressed,
+      style: FilledButton.styleFrom(
+        backgroundColor: color,
+        foregroundColor: Colors.white,
+        disabledBackgroundColor: color.withValues(alpha: .35),
+        disabledForegroundColor: Colors.white70,
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(11)),
+      ),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(icon, size: 25),
+          const SizedBox(height: 7),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(label, maxLines: 1, style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 12)),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+class _ConvoyNoticeDialog extends StatefulWidget {
+  final String sender;
+  final String status;
+  const _ConvoyNoticeDialog({required this.sender, required this.status});
+
+  @override
+  State<_ConvoyNoticeDialog> createState() => _ConvoyNoticeDialogState();
+}
+
+class _ConvoyNoticeDialogState extends State<_ConvoyNoticeDialog>
+    with SingleTickerProviderStateMixin {
+  final FlutterTts _noticeTts = FlutterTts();
+  late final AnimationController _blink = AnimationController(
+    vsync: this, duration: const Duration(milliseconds: 520),
+  )..repeat(reverse: true);
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_speakNotice());
+  }
+
+  Future<void> _speakNotice() async {
+    try {
+      await _noticeTts.setLanguage('tr-TR');
+      await _noticeTts.setSpeechRate(0.43);
+      await _noticeTts.setPitch(1.18);
+      await _noticeTts.awaitSpeakCompletion(true);
+
+      // Prefer a Turkish female voice when the device exposes voice metadata.
+      final dynamic available = await _noticeTts.getVoices;
+      if (available is List) {
+        final voices = available.whereType<Map>().toList();
+        bool isTurkish(Map voice) {
+          final locale = (voice['locale'] ?? '').toString().toLowerCase().replaceAll('-', '_');
+          return locale == 'tr_tr' || locale.startsWith('tr_');
+        }
+        final turkish = voices.where(isTurkish).toList();
+        Map? selected;
+        for (final voice in turkish) {
+          final gender = (voice['gender'] ?? '').toString().toLowerCase();
+          final name = (voice['name'] ?? '').toString().toLowerCase();
+          if (gender.contains('female') || name.contains('female') || name.contains('woman')) {
+            selected = voice;
+            break;
+          }
+        }
+        if (selected != null && selected['name'] != null && selected['locale'] != null) {
+          await _noticeTts.setVoice({
+            'name': selected['name'].toString(),
+            'locale': selected['locale'].toString(),
+          });
+        }
+      }
+
+      final status = widget.status.toUpperCase();
+      final phrase = status == 'ACİL'
+          ? 'Dikkat! Konvoydan sesli uyarı var.'
+          : status == 'ROTA DIŞI'
+            ? 'Dikkat! ${widget.sender} rota dışına çıktı.'
+            : status == 'VARIŞ'
+              ? '${widget.sender} hedefe ulaştı.'
+              : '$status. $status. $status.';
+      if (!mounted) return;
+      RoadProBus.beginSpeech();
+      try {
+        await _noticeTts.speak(phrase).timeout(const Duration(seconds: 20));
+      } finally {
+        RoadProBus.endSpeech();
+      }
+    } catch (_) {
+      // Visual notification remains available if device TTS is unavailable.
+    }
+  }
+
+  Color get _noticeColor {
+    switch (widget.status.toUpperCase()) {
+      case 'BENZİN': return const Color(0xFFD99A12);
+      case 'VARIŞ':
+      case 'YEMEK': return const Color(0xFF238451);
+      case 'ROTA DIŞI':
+      case 'ACİL': return const Color(0xFFD32F2F);
+      default: return const Color(0xFF287BC2);
+    }
+  }
+
+  IconData get _noticeIcon {
+    switch (widget.status.toUpperCase()) {
+      case 'BENZİN': return Icons.local_gas_station;
+      case 'VARIŞ': return Icons.flag;
+      case 'YEMEK': return Icons.restaurant;
+      case 'ROTA DIŞI': return Icons.alt_route;
+      case 'ACİL': return Icons.volume_up;
+      default: return Icons.coffee;
+    }
+  }
+
+  @override
+  void dispose() {
+    unawaited(_noticeTts.stop());
+    _blink.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    backgroundColor: const Color(0xFF171717),
+    title: const Text('KONVOY BİLDİRİMİ',
+      textAlign: TextAlign.center,
+      style: TextStyle(color: Colors.white, fontWeight: FontWeight.w900)),
+    content: FadeTransition(
+      opacity: Tween<double>(begin: .38, end: 1).animate(_blink),
+      child: Container(
+        width: 300,
+        padding: const EdgeInsets.symmetric(vertical: 22, horizontal: 12),
+        decoration: BoxDecoration(
+          color: _noticeColor,
+          borderRadius: BorderRadius.circular(16),
+          boxShadow: [BoxShadow(color: _noticeColor.withValues(alpha: .45), blurRadius: 18)],
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(_noticeIcon, color: Colors.white, size: 42),
+            const SizedBox(height: 10),
+            Text('${widget.sender} – ${widget.status == 'ACİL' ? 'SESLİ UYARI' : widget.status}',
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white, fontSize: 19, fontWeight: FontWeight.w900)),
+          ],
+        ),
+      ),
+    ),
+    actionsAlignment: MainAxisAlignment.center,
+    actions: [
+      FilledButton(
+        onPressed: () => Navigator.of(context).pop(),
+        style: FilledButton.styleFrom(backgroundColor: yellow, foregroundColor: Colors.black),
+        child: const Text('TAMAM', style: TextStyle(fontWeight: FontWeight.w900)),
+      ),
+    ],
+  );
+}
+
+class MapScreen extends StatefulWidget {
+  const MapScreen({super.key});
+
+  @override
+  State<MapScreen> createState() => _MapScreenState();
+}
+
+class _MapScreenState extends State<MapScreen> {
+  final TextEditingController _destinationController = TextEditingController();
+  final FlutterTts _tts = FlutterTts();
+  final MapController _mapController = MapController();
+  String _lastAutoCameraSignature = '';
+  DateTime? _manualCameraUntil;
+  bool _autoFollowConvoy = true;
+  Timer? _peerExpiryTimer;
+  int _tileRefreshKey = 0;
+  List<LatLng> _routePoints = [];
+  List<String> _instructions = [];
+  DriveRoute? _driveRoute;
+  int _routeRequest = 0;
+  bool _drivingOpen = false;
+  bool _routeLoading = false;
+  bool _selectingMapTarget = false;
+  bool _voiceInstructionsEnabled = true;
+  String _routeStatus = 'Gideceğin yeri yazarak rota oluştur.';
+  RoadProRouteTarget? _activeTarget;
+  final Set<String> _activePlaceCategories = <String>{};
+  List<RoadProPlace> _places = <RoadProPlace>[];
+  bool _placesLoading = false;
+  String? _placesError;
+  bool _placesReloadQueued = false;
+
+  @override
+  void initState() {
+    super.initState();
+    RoadProBus.routeTarget.addListener(_onTargetChanged);
+    roadProNightMap.addListener(_onMapThemeChanged);
+    _peerExpiryTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (mounted) setState(() {});
+    });
+    unawaited(_tts.setLanguage('tr-TR'));
+    unawaited(_tts.setSpeechRate(0.48));
+  }
+
+  Future<void> _togglePlaceCategory(String category, bool selected) async {
+    setState(() {
+      if (selected) {
+        _activePlaceCategories.add(category);
+      } else {
+        _activePlaceCategories.remove(category);
+        _places = _places.where((place) => place.category != category).toList();
+      }
+    });
+    if (selected) {
+      if (_placesLoading) {
+        _placesReloadQueued = true;
+      } else {
+        await _loadRoadsidePlaces();
+      }
+    }
+  }
+
+  Future<void> _loadRoadsidePlaces() async {
+    if (_activePlaceCategories.isEmpty || _placesLoading) return;
+    setState(() { _placesLoading = true; _placesError = null; });
+    try {
+      Position? position = RoadProBus.myPosition;
+      if (position == null) {
+        var permission = await Geolocator.checkPermission();
+        if (permission == LocationPermission.denied) permission = await Geolocator.requestPermission();
+        if (permission == LocationPermission.denied || permission == LocationPermission.deniedForever) {
+          throw Exception('Yakındaki yerleri göstermek için konum izni gerekli.');
+        }
+        if (!await Geolocator.isLocationServiceEnabled()) throw Exception('Telefonun GPS konumunu aç.');
+        position = await Geolocator.getCurrentPosition(locationSettings: const LocationSettings(accuracy: LocationAccuracy.high, timeLimit: Duration(seconds: 15)));
+        RoadProBus.myPosition = position;
+      }
+      final lat = position.latitude;
+      final lon = position.longitude;
+      final blocks = <String>[];
+      void add(String selector) {
+        for (final type in ['node', 'way', 'relation']) {
+          blocks.add('$type$selector(around:12000,$lat,$lon);');
+        }
+      }
+      if (_activePlaceCategories.contains('fuel')) add('["amenity"="fuel"]');
+      if (_activePlaceCategories.contains('food')) {
+        for (final amenity in ['restaurant', 'cafe', 'fast_food', 'food_court']) {
+          add('["amenity"="$amenity"]');
+        }
+      }
+      if (_activePlaceCategories.contains('hospital')) {
+        add('["amenity"="hospital"]');
+        add('["healthcare"="hospital"]');
+      }
+      if (_activePlaceCategories.contains('lodging')) {
+        for (final tourism in ['hotel', 'motel', 'guest_house', 'hostel', 'apartment', 'chalet', 'camp_site']) {
+          add('["tourism"="$tourism"]');
+        }
+      }
+      if (_activePlaceCategories.contains('mechanic')) {
+        add('["shop"="car_repair"]');
+        add('["amenity"="car_repair"]');
+        add('["craft"="car_repair"]');
+      }
+      if (_activePlaceCategories.contains('police')) add('["amenity"="police"]["name"!~"jandarma|gendarmerie",i]');
+      // Yalnızca adı açıkça jandarma/gendarmerie olarak etiketlenmiş kamuya açık birimler.
+      if (_activePlaceCategories.contains('gendarmerie')) {
+        add('["amenity"="police"]["name"~"jandarma|gendarmerie",i]');
+        add('["office"="government"]["name"~"jandarma|gendarmerie",i]');
+      }
+      if (blocks.isEmpty) return;
+      final query = '[out:json][timeout:25];(${blocks.join()} );out center tags;';
+      final response = await http.post(
+        Uri.parse('https://overpass-api.de/api/interpreter'),
+        headers: {'User-Agent': 'ROAD-PRO/0.5', 'Accept': 'application/json'},
+        body: {'data': query},
+      ).timeout(const Duration(seconds: 35));
+      if (response.statusCode != 200) throw Exception('Harita yerleri servisi yanıt vermedi (${response.statusCode}).');
+      final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      final elements = (decoded['elements'] as List<dynamic>? ?? const []);
+      final found = <String, RoadProPlace>{};
+      for (final raw in elements) {
+        final element = raw as Map<String, dynamic>;
+        final tags = (element['tags'] as Map<String, dynamic>?) ?? const <String, dynamic>{};
+        final name = (tags['name'] ?? tags['brand'] ?? tags['operator'] ?? '').toString().trim();
+        if (name.isEmpty) continue;
+        final amenity = (tags['amenity'] ?? '').toString();
+        final nameLower = name.toLowerCase();
+        String category;
+        if (amenity == 'fuel') {
+          category = 'fuel';
+        } else if (['restaurant', 'cafe', 'fast_food', 'food_court'].contains(amenity)) {
+          category = 'food';
+        } else if (amenity == 'hospital' || tags['healthcare'] == 'hospital') {
+          category = 'hospital';
+        } else if (['hotel', 'motel', 'guest_house', 'hostel', 'apartment', 'chalet', 'camp_site'].contains(tags['tourism'])) {
+          category = 'lodging';
+        } else if (tags['shop'] == 'car_repair' || amenity == 'car_repair' || tags['craft'] == 'car_repair') {
+          category = 'mechanic';
+        } else if (amenity == 'police' && (nameLower.contains('jandarma') || nameLower.contains('gendarmerie'))) {
+          category = 'gendarmerie';
+        } else if (amenity == 'police') {
+          category = 'police';
+        } else if ((tags['office'] == 'government') && (nameLower.contains('jandarma') || nameLower.contains('gendarmerie'))) {
+          category = 'gendarmerie';
+        } else {
+          continue;
+        }
+        if (!_activePlaceCategories.contains(category)) continue;
+        final centerData = element['center'] as Map<String, dynamic>?;
+        final latitude = (element['lat'] ?? centerData?['lat']) as num?;
+        final longitude = (element['lon'] ?? centerData?['lon']) as num?;
+        if (latitude == null || longitude == null) continue;
+        final addressParts = [tags['addr:street'], tags['addr:housenumber'], tags['addr:city']]
+            .where((part) => part != null && part.toString().trim().isNotEmpty).map((part) => part.toString()).toList();
+        final id = '${element['type']}/${element['id']}';
+        found[id] = RoadProPlace(
+          id: id, name: name, category: category,
+          latitude: latitude.toDouble(), longitude: longitude.toDouble(),
+          address: addressParts.join(' '),
+        );
+      }
+      if (!mounted) return;
+      setState(() {
+        _places = found.values.toList()..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+      });
+    } catch (error) {
+      if (mounted) setState(() => _placesError = error.toString().replaceFirst('Exception: ', ''));
+    } finally {
+      if (mounted) setState(() => _placesLoading = false);
+      if (mounted && _placesReloadQueued) {
+        _placesReloadQueued = false;
+        unawaited(_loadRoadsidePlaces());
+      }
+    }
+  }
+
+  IconData _placeIcon(String category) {
+    switch (category) {
+      case 'fuel': return Icons.local_gas_station;
+      case 'food': return Icons.restaurant;
+      case 'hospital': return Icons.local_hospital;
+      case 'lodging': return Icons.hotel;
+      case 'mechanic': return Icons.car_repair;
+      case 'police': return Icons.local_police;
+      default: return Icons.shield;
+    }
+  }
+
+  Color _placeColor(String category) {
+    switch (category) {
+      case 'fuel': return const Color(0xFF63D471);
+      case 'food': return const Color(0xFFFFB547);
+      case 'hospital': return const Color(0xFFFF6B7A);
+      case 'lodging': return const Color(0xFFB995FF);
+      case 'mechanic': return const Color(0xFF8BC6FF);
+      case 'police': return const Color(0xFF55B8FF);
+      default: return const Color(0xFFB995FF);
+    }
+  }
+
+  void _showPlaceDetails(RoadProPlace place) {
+    showModalBottomSheet<void>(
+      context: context, backgroundColor: panel, isScrollControlled: false,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
+      builder: (sheetContext) => SafeArea(child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 18, 20, 22),
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [Icon(_placeIcon(place.category), color: _placeColor(place.category)), const SizedBox(width: 10), Expanded(child: Text(place.name, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w900))),]),
+          const SizedBox(height: 8),
+          Text({'fuel':'Benzin istasyonu','food':'Yemek yeri','hospital':'Hastane','lodging':'Konaklama yeri','mechanic':'Araç tamircisi','police':'Kamuya açık polis birimi','gendarmerie':'Kamuya açık jandarma birimi'}[place.category] ?? 'Harita noktası', style: const TextStyle(color: muted, fontSize: 12)),
+          if (place.address.isNotEmpty) ...[const SizedBox(height: 6), Text(place.address, style: const TextStyle(color: Colors.white70, fontSize: 12))],
+          const SizedBox(height: 16),
+          SizedBox(width: double.infinity, child: FilledButton.icon(
+            onPressed: () {
+              Navigator.of(sheetContext).pop();
+              final target = RoadProRouteTarget(place.name, place.latitude, place.longitude);
+              _destinationController.text = place.name;
+              _activeTarget = null;
+              RoadProBus.routeTarget.value = target;
+            },
+            icon: const Icon(Icons.navigation), label: const Text('BURAYA GİT'),
+            style: FilledButton.styleFrom(backgroundColor: yellow, foregroundColor: Colors.black),
+          )),
+        ]),
+      )),
+    );
+  }
+
+  Widget _placeFilters() {
+    final categories = <String, String>{'fuel':'Benzin','food':'Yemek','hospital':'Hastane','lodging':'Konaklama','mechanic':'Tamirci','police':'Polis','gendarmerie':'Jandarma'};
+    return Container(
+      padding: const EdgeInsets.all(11),
+      decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(14), border: Border.all(color: Colors.white.withValues(alpha: .08))),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [const Expanded(child: Text('YOL ÜSTÜ NOKTALAR', style: TextStyle(color: yellow, fontWeight: FontWeight.w900, fontSize: 11, letterSpacing: .8))), if (_placesLoading) const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: yellow)), IconButton(visualDensity: VisualDensity.compact, tooltip: 'Noktaları yenile', onPressed: _placesLoading || _activePlaceCategories.isEmpty ? null : _loadRoadsidePlaces, icon: const Icon(Icons.refresh, color: yellow, size: 18))]),
+        Wrap(spacing: 7, runSpacing: 3, children: categories.entries.map((entry) => FilterChip(
+          selected: _activePlaceCategories.contains(entry.key),
+          label: Row(mainAxisSize: MainAxisSize.min, children: [Icon(_placeIcon(entry.key), size: 15), const SizedBox(width: 5), Text(entry.value)]),
+          onSelected: (value) => _togglePlaceCategory(entry.key, value),
+          selectedColor: _placeColor(entry.key).withValues(alpha: .22),
+          checkmarkColor: _placeColor(entry.key),
+          labelStyle: TextStyle(color: _activePlaceCategories.contains(entry.key) ? _placeColor(entry.key) : Colors.white70, fontSize: 11, fontWeight: FontWeight.w700),
+          side: BorderSide(color: _activePlaceCategories.contains(entry.key) ? _placeColor(entry.key) : Colors.white24),
+          backgroundColor: const Color(0xFF202020),
+        )).toList()),
+        if (_activePlaceCategories.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 5), child: Text(_placesError ?? '${_places.length} nokta gösteriliyor · Yaklaşık 12 km çevre', style: TextStyle(color: _placesError == null ? muted : Colors.orangeAccent, fontSize: 10))),
+        if (_activePlaceCategories.isNotEmpty && !_placesLoading && _places.isEmpty && _placesError == null) const Padding(padding: EdgeInsets.only(top: 4), child: Text('Seçilen kategorilerde kayıt bulunamadı.', style: TextStyle(color: muted, fontSize: 10))),
+      ]),
+    );
+  }
+
+  void _onMapThemeChanged() {
+    if (mounted) setState(() {});
+  }
+
+  // API anahtarı istemeyen OpenStreetMap standart döşemeleri kullanılır.
+  // CARTO katmanları API KEY REQUIRED döndürdüğü için kaldırıldı.
+  // Neon rota çizgisi harita döşemelerinden bağımsız çizilir.
+  String _tileUrl(bool night) =>
+      'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+
+  Widget _buildMapTiles({required bool night, required Key key}) {
+    final tiles = TileLayer(
+      key: key,
+      urlTemplate: _tileUrl(night),
+      userAgentPackageName: 'com.roadpro.app',
+      maxZoom: 19,
+    );
+    if (!night) return tiles;
+    // OSM'nin API anahtarı gerektirmeyen döşemelerini gece görünümüne dönüştür.
+    return ColorFiltered(
+      colorFilter: const ColorFilter.matrix(<double>[
+        .34, 0, 0, 0, 0,
+        0, .38, 0, 0, 0,
+        0, 0, .52, 0, 10,
+        0, 0, 0, 1, 0,
+      ]),
+      child: tiles,
+    );
+  }
+
+  void _scheduleConvoyCamera(List<LatLng> visibleVehicles) {
+    if (!_autoFollowConvoy || visibleVehicles.isEmpty) return;
+    final manualUntil = _manualCameraUntil;
+    if (manualUntil != null && DateTime.now().isBefore(manualUntil)) return;
+    // Kamera her GPS paketinde titremesin; yaklaşık 10 metre ve üzeri
+    // değişiklikte yeniden kadrajlanır.
+    final signature = visibleVehicles
+        .map((point) => '${point.latitude.toStringAsFixed(4)},${point.longitude.toStringAsFixed(4)}')
+        .join('|');
+    if (signature == _lastAutoCameraSignature) return;
+    _lastAutoCameraSignature = signature;
+    final snapshot = List<LatLng>.unmodifiable(visibleVehicles);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_autoFollowConvoy) return;
+      final pauseUntil = _manualCameraUntil;
+      if (pauseUntil != null && DateTime.now().isBefore(pauseUntil)) return;
+      try {
+        if (snapshot.length == 1) {
+          _mapController.move(snapshot.first, 16.2);
+        } else {
+          _mapController.fitCamera(CameraFit.bounds(
+            bounds: LatLngBounds.fromPoints(snapshot),
+            padding: const EdgeInsets.fromLTRB(68, 78, 68, 68),
+            maxZoom: 16.2,
+          ));
+        }
+      } catch (_) {
+        // GPS noktaları üst üste geldiğinde mevcut kamera korunur.
+      }
+    });
+  }
+
+  void _onTargetChanged() {
+    final target = RoadProBus.routeTarget.value;
+    if (target == null) {
+      _destinationController.clear();
+      if (mounted) {
+        setState(() {
+          _activeTarget = null;
+          _routeRequest++;
+          _driveRoute = null;
+          _routePoints = [];
+          _instructions = [];
+          _routeLoading = false;
+          _routeStatus = 'Gideceğin yeri yazarak rota oluştur.';
+        });
+      }
+      return;
+    }
+    if (_activeTarget?.latitude == target.latitude &&
+        _activeTarget?.longitude == target.longitude) {
+      return;
+    }
+    _activeTarget = target;
+    _destinationController.text = target.name;
+    unawaited(_buildRoute(target, announce: true));
+  }
+
+  Future<void> _shareMyLocationWithConvoy() async {
+    if (RoadProBus.room?.localParticipant == null) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Önce Telsiz bölümünden konvoy grubuna bağlan.')));
+      return;
+    }
+    if (!RoadProBus.locationSharing.value) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Canlı konum paylaşımı Ayarlar bölümünde kapalı.')));
+      return;
+    }
+    try {
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) permission = await Geolocator.requestPermission();
+      if (permission == LocationPermission.denied || permission == LocationPermission.deniedForever) {
+        throw Exception('Konum izni verilmedi.');
+      }
+      if (!await Geolocator.isLocationServiceEnabled()) throw Exception('Telefonun GPS konumunu aç.');
+      final position = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(accuracy: LocationAccuracy.high, timeLimit: Duration(seconds: 15)),
+      );
+      RoadProBus.myPosition = position;
+      await RoadProBus.room!.localParticipant!.publishData(
+        utf8.encode(jsonEncode({
+          'name': RoadProBus.myName,
+          'vehicleType': RoadProBus.vehicleType,
+          'driverNumber': RoadProBus.driverNumber,
+          'lat': position.latitude,
+          'lng': position.longitude,
+          'time': DateTime.now().toIso8601String(),
+        })),
+        reliable: true,
+        topic: 'roadpro-location',
+      );
+      RoadProBus.peers.value = Map<String, RoadProPeer>.from(RoadProBus.peers.value);
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Konumun konvoy sürücülerine gönderildi.')));
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Konum gönderilemedi: $e')));
+    }
+  }
+
+  Future<void> _searchAndCreateRoute() async {
+    final query = _destinationController.text.trim();
+    if (query.isEmpty) {
+      setState(() => _routeStatus = 'Lütfen hedef konum yaz.');
+      return;
+    }
+    setState(() { _routeLoading = true; _routeStatus = 'Hedef aranıyor...'; });
+    try {
+      final uri = Uri.https('nominatim.openstreetmap.org', '/search', {
+        'q': query, 'format': 'jsonv2', 'limit': '1',
+      });
+      final response = await http.get(uri, headers: {
+        'User-Agent': 'ROAD-PRO/0.5 (navigation)',
+        'Accept': 'application/json',
+      }).timeout(const Duration(seconds: 20));
+      if (response.statusCode != 200) throw Exception('Hedef arama servisi yanıt vermedi.');
+      final results = jsonDecode(response.body) as List<dynamic>;
+      if (results.isEmpty) throw Exception('Bu isimle hedef bulunamadı.');
+      final item = results.first as Map<String, dynamic>;
+      final target = RoadProRouteTarget(
+        item['display_name']?.toString().split(',').take(2).join(',') ?? query,
+        double.parse(item['lat'].toString()),
+        double.parse(item['lon'].toString()),
+      );
+      // routeTarget dinleyicisi rotayı tek noktadan hesaplar. Önceki sürümde
+      // burada ayrıca _buildRoute çağrıldığı için aynı rota iki kez isteniyordu.
+      _activeTarget = null;
+      RoadProBus.routeTarget.value = target;
+      try {
+        await RoadProBus.room?.localParticipant?.publishData(
+          utf8.encode(jsonEncode({'name': target.name, 'lat': target.latitude, 'lng': target.longitude})),
+          reliable: true,
+          topic: 'roadpro-route',
+        );
+      } catch (_) {
+        // Yerel cihaz rotayı hesaplamaya devam eder; grup senkronu başarısızsa
+        // tek başına rota oluşturmayı engelleme.
+      }
+    } catch (e) {
+      if (mounted) setState(() { _routeLoading = false; _routeStatus = 'Rota oluşturulamadı: $e'; });
+    }
+  }
+
+  Future<void> _buildRoute(RoadProRouteTarget target, {required bool announce}) async {
+    final request = ++_routeRequest;
+    if (mounted) {
+      setState(() {
+        _routeLoading = true;
+        _driveRoute = null;
+        _routePoints = [];
+        _instructions = [];
+        _routeStatus = 'Konum alınıyor ve sürüş rotası hesaplanıyor...';
+      });
+    }
+    try {
+      Position? position = RoadProBus.myPosition;
+      if (position == null || DateTime.now().difference(position.timestamp) > const Duration(seconds: 15)) {
+        var permission = await Geolocator.checkPermission();
+        if (permission == LocationPermission.denied) permission = await Geolocator.requestPermission();
+        if (permission == LocationPermission.denied || permission == LocationPermission.deniedForever) {
+          throw Exception('Rota için cihaz konum izni gerekli. Telsiz kullanımı için bu izin gerekmez.');
+        }
+        if (!await Geolocator.isLocationServiceEnabled()) throw Exception('Telefonun konum/GPS hizmetini aç.');
+        position = await Geolocator.getCurrentPosition(
+          locationSettings: const LocationSettings(accuracy: LocationAccuracy.high, timeLimit: Duration(seconds: 20)),
+        );
+        RoadProBus.myPosition = position;
+      }
+      final route = await DriveRoute.fetch(LatLng(position.latitude, position.longitude),
+        LatLng(target.latitude, target.longitude));
+      if (!mounted || request != _routeRequest) return;
+      _applyDrivingRoute(route);
+      _destinationController.clear();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && request == _routeRequest && route.points.length > 1) {
+          _mapController.fitCamera(CameraFit.bounds(
+            bounds: LatLngBounds.fromPoints(route.points),
+            padding: const EdgeInsets.all(42),
+          ));
+        }
+      });
+      if (announce && _voiceInstructionsEnabled && !_drivingOpen) {
+        await _tts.speak('Rota oluşturuldu. Mesafe ${(route.distance / 1000).toStringAsFixed(1)} kilometre. Tahmini süre ${(route.duration / 60).round()} dakika.');
+      }
+    } catch (e) {
+      if (mounted && request == _routeRequest) setState(() => _routeStatus = 'Rota hesaplanamadı: $e');
+    } finally {
+      if (mounted && request == _routeRequest) setState(() => _routeLoading = false);
+    }
+  }
+
+  void _applyDrivingRoute(DriveRoute route) {
+    if (!mounted) return;
+    setState(() {
+      _driveRoute = route;
+      _routePoints = route.points;
+      _instructions = route.steps.map((step) => step.instruction).toList();
+      _routeStatus = '${(route.distance / 1000).toStringAsFixed(1)} km • yaklaşık ${(route.duration / 60).round()} dakika';
+    });
+  }
+
+  Future<void> _startDrivingNavigation() async {
+    final route = _driveRoute;
+    final target = _activeTarget;
+    if (route == null || target == null || _drivingOpen) return;
+    _drivingOpen = true;
+    final convoyAtStart = RoadProBus.activeRoomName;
+    try { await _tts.stop(); } catch (_) {}
+    if (!mounted) return;
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => DrivingScreen(
+        route: route,
+        target: LatLng(target.latitude, target.longitude),
+        targetName: target.name,
+        nightMap: roadProNightMap,
+        voiceEnabled: _voiceInstructionsEnabled,
+        peerUpdates: RoadProBus.peers,
+        targetUpdates: RoadProBus.routeTarget,
+        targetChanged: () {
+          final current = RoadProBus.routeTarget.value;
+          return current != null && (current.latitude != target.latitude || current.longitude != target.longitude);
+        },
+        peerMarkers: () => RoadProBus.peers.value.values
+          .where((p) => DateTime.now().difference(p.updatedAt) <= const Duration(seconds: 35))
+          .map((p) => Marker(point: LatLng(p.latitude, p.longitude), width: 100, height: 64, rotate: true,
+            child: _DriverMapMarker(number: p.driverNumber, name: p.name,
+              color: const Color(0xFF37B7FF), vehicleType: p.vehicleType))).toList(),
+        onReroute: (revised) {
+          if (mounted && identical(_activeTarget, target)) _applyDrivingRoute(revised);
+        },
+        radioReady: RoadProBus.radioReady,
+        transmitting: RoadProBus.transmitting,
+        connectionStatus: RoadProBus.connectionStatus,
+        onTalk: (held) {
+          final action = RoadProBus.talkAction;
+          if (action != null) { unawaited(action(held)); }
+        },
+        onNotice: (status) {
+          final action = RoadProBus.noticeAction;
+          if (action != null && RoadProBus.radioReady.value) { unawaited(action(status)); }
+        },
+        onSpeechStart: RoadProBus.beginSpeech,
+        onSpeechEnd: RoadProBus.endSpeech,
+        onArrival: () async {
+          final room = RoadProBus.room;
+          if (room == null || convoyAtStart.isEmpty || RoadProBus.activeRoomName != convoyAtStart ||
+              !RoadProBus.radioReady.value || !RoadProBus.locationSharing.value) {
+            return;
+          }
+          try {
+            await room.localParticipant?.publishData(utf8.encode(jsonEncode({
+              'sender': RoadProBus.myName.isEmpty ? 'Konvoy sürücüsü' : RoadProBus.myName,
+              'status': 'VARIŞ',
+              'sentAt': DateTime.now().toIso8601String(),
+            })), reliable: true, topic: 'roadpro-convoy-notice');
+          } catch (_) {}
+        },
+        onDeviation: () async {
+          // Notify the original convoy only, and respect location-sharing settings.
+          final room = RoadProBus.room;
+          if (room == null || convoyAtStart.isEmpty || RoadProBus.activeRoomName != convoyAtStart ||
+              !RoadProBus.radioReady.value || !RoadProBus.locationSharing.value) {
+            return;
+          }
+          try {
+            await room.localParticipant?.publishData(utf8.encode(jsonEncode({
+              'sender': RoadProBus.myName.isEmpty ? 'Konvoy sürücüsü' : RoadProBus.myName,
+              'status': 'ROTA DIŞI',
+              'sentAt': DateTime.now().toIso8601String(),
+            })), reliable: true, topic: 'roadpro-convoy-notice');
+          } catch (_) { /* driving guidance must continue independently */ }
+        },
+      ),
+    ));
+    _drivingOpen = false;
+  }
+
+  Future<void> _speakInstructions() async {
+    if (!_voiceInstructionsEnabled || _instructions.isEmpty) return;
+    await _tts.speak(_instructions.take(8).join('. '));
+  }
+
+  void _selectMapTarget(LatLng point) {
+    final target = RoadProRouteTarget('Haritadan seçilen hedef', point.latitude, point.longitude);
+    _destinationController.text = target.name;
+    _activeTarget = null;
+    if (mounted) setState(() => _selectingMapTarget = false);
+    RoadProBus.routeTarget.value = target;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Hedef seçildi. Sürüş rotası hesaplanıyor.')),
+    );
+    final participant = RoadProBus.room?.localParticipant;
+    if (participant != null) {
+      unawaited(participant.publishData(
+        utf8.encode(jsonEncode({'name': target.name, 'lat': target.latitude, 'lng': target.longitude})),
+        reliable: true,
+        topic: 'roadpro-route',
+      ).catchError((_) {}));
+    }
+  }
+
+  @override
+  void dispose() {
+    RoadProBus.routeTarget.removeListener(_onTargetChanged);
+    roadProNightMap.removeListener(_onMapThemeChanged);
+    _peerExpiryTimer?.cancel();
+    _destinationController.dispose();
+    unawaited(_tts.stop());
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<Map<String, RoadProPeer>>(
+    valueListenable: RoadProBus.peers,
+    builder: (context, peers, _) {
+      // Son 35 saniyede konum göndermeyen cihazlar canlı listeden çıkarılır.
+      // Böylece gruptan ayrılan veya konum paylaşımını kapatan araçlar takılı kalmaz.
+      final now = DateTime.now();
+      final activePeerEntries = peers.entries.where((entry) =>
+        now.difference(entry.value.updatedAt) <= const Duration(seconds: 35)).toList();
+      final activePeers = activePeerEntries.map((entry) => entry.value).toList();
+      final me = RoadProBus.myPosition;
+      final points = <LatLng>[];
+      if (me != null) points.add(LatLng(me.latitude, me.longitude));
+      for (final p in activePeers) { points.add(LatLng(p.latitude, p.longitude)); }
+      final center = points.isNotEmpty ? points.first : const LatLng(39.0, 35.0);
+      final markers = <Marker>[];
+      var vehicleNumber = 1;
+      var vehicleColorIndex = 0;
+      // Konvoydaki her araca ayrı, kolay ayırt edilen neon renk verilir.
+      const driverColors = [
+        Color(0xFF37B7FF), Color(0xFFFF9F43), Color(0xFFB388FF),
+        Color(0xFFFF6B9A), Color(0xFF42D6C5), Color(0xFFFFD400),
+        Color(0xFF7CFF6B), Color(0xFFFF4D4D), Color(0xFF4DFFF3),
+        Color(0xFFFF70F0), Color(0xFF9DA7FF), Color(0xFFD7FF4D),
+      ];
+      if (me != null) {
+        final myColor = driverColors[vehicleColorIndex++ % driverColors.length];
+        markers.add(Marker(point: LatLng(me.latitude, me.longitude), width: 124, height: 76,
+          child: _DriverMapMarker(number: RoadProBus.driverNumber, name: RoadProBus.myName.isEmpty ? 'BEN' : RoadProBus.myName, color: myColor, vehicleType: RoadProBus.vehicleType)));
+      }
+      for (final p in activePeers) {
+        final fallbackNumber = vehicleNumber++;
+        final color = driverColors[vehicleColorIndex++ % driverColors.length];
+        markers.add(Marker(point: LatLng(p.latitude, p.longitude), width: 124, height: 76,
+          child: _DriverMapMarker(number: p.driverNumber > 0 ? p.driverNumber : fallbackNumber, name: p.name, color: color, vehicleType: p.vehicleType)));
+      }
+      final target = RoadProBus.routeTarget.value;
+      if (target != null) {
+        markers.add(Marker(point: LatLng(target.latitude, target.longitude), width: 110, height: 60, child: const _MapPin(label: 'HEDEF', color: Colors.redAccent)));
+      }
+      for (final place in _places) {
+        markers.add(Marker(
+          point: LatLng(place.latitude, place.longitude), width: 46, height: 50,
+          child: GestureDetector(
+            onTap: () => _showPlaceDetails(place),
+            child: Container(
+              decoration: BoxDecoration(color: const Color(0xEE171717), shape: BoxShape.circle, border: Border.all(color: _placeColor(place.category), width: 2), boxShadow: [BoxShadow(color: _placeColor(place.category).withValues(alpha: .35), blurRadius: 10)]),
+              child: Icon(_placeIcon(place.category), color: _placeColor(place.category), size: 22),
+            ),
+          ),
+        ));
+      }
+      final vehicles = <_VehiclePosition>[];
+      if (me != null) vehicles.add(_VehiclePosition('${RoadProBus.myName} (Ben)', me.latitude, me.longitude));
+      for (final p in activePeers) { vehicles.add(_VehiclePosition(p.name, p.latitude, p.longitude)); }
+      // Araçlar hareket ettikçe kadraj tüm konvoyu kapsayacak biçimde yenilenir.
+      // Sürücü haritayı elle sürükler/zoom yaparsa 12 saniye müdahale edilmez.
+      _scheduleConvoyCamera(points);
+      return ListView(padding: const EdgeInsets.fromLTRB(14, 12, 14, 24), children: [
+        Row(children: [
+          const Expanded(child: Text('ROAD PRO · KONVOY', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w900, letterSpacing: .8, fontSize: 15))),
+          Container(padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5), decoration: BoxDecoration(color: (RoadProBus.room != null ? Colors.greenAccent : muted).withValues(alpha: .13), borderRadius: BorderRadius.circular(20)), child: Text(RoadProBus.room != null ? 'Konvoy bağlı' : 'Bağlı değil', style: TextStyle(color: RoadProBus.room != null ? Colors.greenAccent : muted, fontSize: 10, fontWeight: FontWeight.bold))),
+        ]),
+        const SizedBox(height: 14),
+        const Text('Konvoy Navigasyonu', style: TextStyle(fontSize: 19, fontWeight: FontWeight.w900)),
+        const SizedBox(height: 12),
+        Container(
+          padding: const EdgeInsets.all(13),
+          decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(18), border: Border.all(color: Colors.white.withValues(alpha: .07))),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [const Icon(Icons.location_on_outlined, color: yellow, size: 19), const SizedBox(width: 7), const Text('Gidilecek konum', style: TextStyle(color: muted, fontSize: 11, fontWeight: FontWeight.w700))]),
+            TextField(
+              controller: _destinationController,
+              textInputAction: TextInputAction.search,
+              onSubmitted: (_) => _searchAndCreateRoute(),
+              decoration: const InputDecoration(hintText: 'Hedef adresi veya yer adı yazın', border: InputBorder.none, isDense: true, contentPadding: EdgeInsets.only(left: 26, top: 8, bottom: 10)),
+            ),
+            const Divider(height: 1, color: Colors.white24),
+            InkWell(
+              onTap: () => setState(() => _selectingMapTarget = !_selectingMapTarget),
+              borderRadius: BorderRadius.circular(10),
+              child: Padding(
+                padding: const EdgeInsets.only(top: 12, bottom: 3),
+                child: Row(children: [
+                  Icon(_selectingMapTarget ? Icons.check_circle : Icons.my_location, color: yellow, size: 17),
+                  const SizedBox(width: 8),
+                  Text(_selectingMapTarget ? 'Haritada bir noktaya dokun' : 'Haritadan hedef seç', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                  const Spacer(),
+                  if (_selectingMapTarget) const Text('SEÇİM AÇIK', style: TextStyle(color: yellow, fontSize: 9, fontWeight: FontWeight.w900)),
+                ]),
+              ),
+            ),
+          ]),
+        ),
+        const SizedBox(height: 10),
+        SizedBox(width: double.infinity, child: FilledButton.icon(
+          onPressed: _routeLoading ? null : _searchAndCreateRoute,
+          icon: _routeLoading ? const SizedBox(width: 17, height: 17, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black)) : const Icon(Icons.alt_route, size: 19),
+          label: Text(_routeLoading ? 'ROTA HAZIRLANIYOR' : 'ROTA OLUŞTUR', style: const TextStyle(fontWeight: FontWeight.w900, letterSpacing: .5)),
+          style: FilledButton.styleFrom(backgroundColor: yellow, foregroundColor: Colors.black, padding: const EdgeInsets.symmetric(vertical: 16), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14))),
+        )),
+        const SizedBox(height: 8),
+        SizedBox(width: double.infinity, child: FilledButton.icon(
+          onPressed: _driveRoute != null && !_routeLoading ? _startDrivingNavigation : null,
+          icon: const Icon(Icons.navigation, size: 17),
+          label: const Text('NAVİGASYONU BAŞLAT', style: TextStyle(fontWeight: FontWeight.w900, letterSpacing: .4)),
+          style: FilledButton.styleFrom(backgroundColor: _routePoints.length > 1 ? const Color(0xFF292929) : panel, foregroundColor: _routePoints.length > 1 ? yellow : muted, padding: const EdgeInsets.symmetric(vertical: 14), shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13))),
+        )),
+        if (_routePoints.isEmpty && (_routeStatus.startsWith('Rota hesaplanamadı') || _routeStatus.startsWith('Rota oluşturulamadı')))
+          Padding(padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Text(_routeStatus, style: const TextStyle(color: Colors.redAccent, fontSize: 12))),
+        const SizedBox(height: 8),
+        SizedBox(width: double.infinity, child: OutlinedButton.icon(
+          onPressed: _shareMyLocationWithConvoy,
+          icon: const Icon(Icons.my_location, size: 18),
+          label: const Text('KONUMUMU KONVOYLA PAYLAŞ', style: TextStyle(fontWeight: FontWeight.w800, letterSpacing: .25)),
+          style: OutlinedButton.styleFrom(foregroundColor: const Color(0xFFB66CFF), side: const BorderSide(color: Color(0xFF9B4DFF)), padding: const EdgeInsets.symmetric(vertical: 12)),
+        )),
+        const SizedBox(height: 12),
+        _neonConvoyBanner(),
+        const SizedBox(height: 14),
+        Row(children: [
+          const Expanded(child: Text('KONVOY TAKİBİ', style: TextStyle(color: yellow, fontWeight: FontWeight.w900, letterSpacing: 1, fontSize: 12))),
+          Text('${vehicles.length} sürücü', style: const TextStyle(color: muted, fontSize: 11, fontWeight: FontWeight.w700)),
+        ]),
+        const SizedBox(height: 8),
+        _placeFilters(),
+        const SizedBox(height: 8),
+        Container(
+          padding: const EdgeInsets.all(4),
+          decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(20), border: Border.all(color: Colors.white.withValues(alpha: .10)), boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: .25), blurRadius: 18, offset: const Offset(0, 7))]),
+          child: SizedBox(height: 330, child: ClipRRect(
+            borderRadius: BorderRadius.circular(16),
+            child: Stack(children: [
+              FlutterMap(
+                mapController: _mapController,
+                options: MapOptions(initialCenter: center, initialZoom: points.length > 1 ? 13 : 6, maxZoom: 19, onPositionChanged: (_, hasGesture) { if (hasGesture) _manualCameraUntil = DateTime.now().add(const Duration(seconds: 12)); }, onTap: (_, point) {
+                  if (_selectingMapTarget) {
+                    _selectMapTarget(point);
+                  } else {
+                    // Telefon ve tablette haritanın boş alanına dokununca tam ekran açılır.
+                    _openFullScreenMap(markers, center);
+                  }
+                }),
+                children: [
+                  _buildMapTiles(night: roadProNightMap.value, key: ValueKey('map-tiles-$_tileRefreshKey-${roadProNightMap.value}')),
+                  if (_routePoints.length > 1) PolylineLayer(polylines: [
+                    Polyline(points: _routePoints, color: const Color(0xFF2196F3).withValues(alpha: .22), strokeWidth: 22),
+                    Polyline(points: _routePoints, color: const Color(0xFF164BA3).withValues(alpha: .48), strokeWidth: 14),
+                    Polyline(points: _routePoints, color: const Color(0xFF2585FF), strokeWidth: 5.5),
+                  ]),
+                  MarkerLayer(markers: markers),
+                ],
+              ),
+              Positioned(left: 10, top: 10, child: Row(mainAxisSize: MainAxisSize.min, children: [
+                _mapThemeButton(context, night: true),
+                const SizedBox(width: 5),
+                _mapThemeButton(context, night: false),
+              ])),
+              if (_selectingMapTarget)
+                Positioned(left: 12, right: 12, bottom: 12, child: IgnorePointer(child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  decoration: BoxDecoration(color: const Color(0xEE171717), borderRadius: BorderRadius.circular(12), border: Border.all(color: yellow.withValues(alpha: .7))),
+                  child: const Row(mainAxisAlignment: MainAxisAlignment.center, children: [Icon(Icons.touch_app, color: yellow, size: 17), SizedBox(width: 8), Text('Hedef olarak belirlemek için haritaya dokun', style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w700))]),
+                ))),
+              Positioned(right: 10, top: 10, child: Row(children: [
+                Material(color: const Color(0xDD171717), borderRadius: BorderRadius.circular(12), child: IconButton(tooltip: _autoFollowConvoy ? 'Araç takibini kapat' : 'Araçları takip et', onPressed: () { setState(() { _autoFollowConvoy = !_autoFollowConvoy; _manualCameraUntil = null; _lastAutoCameraSignature = ''; }); if (_autoFollowConvoy) _scheduleConvoyCamera(points); }, icon: Icon(Icons.center_focus_strong, color: _autoFollowConvoy ? Colors.greenAccent : yellow))),
+                const SizedBox(width: 5),
+                Material(color: const Color(0xDD171717), borderRadius: BorderRadius.circular(12), child: IconButton(tooltip: 'Haritayı yenile', onPressed: () => setState(() => _tileRefreshKey++), icon: const Icon(Icons.refresh, color: yellow))),
+                const SizedBox(width: 6),
+                Material(color: const Color(0xDD171717), borderRadius: BorderRadius.circular(12), child: IconButton(tooltip: 'Tam ekran (haritaya da dokunabilirsin)', onPressed: () => _openFullScreenMap(markers, center), icon: const Icon(Icons.fullscreen, color: yellow))),
+              ])),
+              if (_routePoints.length < 2 && vehicles.isEmpty)
+                Positioned(left: 12, right: 12, bottom: 12, child: Container(padding: const EdgeInsets.all(10), decoration: BoxDecoration(color: const Color(0xDD101010), borderRadius: BorderRadius.circular(12)), child: const Text('Konvoy konumları ve oluşturduğun rota burada canlı görünecek.', textAlign: TextAlign.center, style: TextStyle(color: Colors.white70, fontSize: 11)))),
+            ]),
+          )),
+        ),
+        const SizedBox(height: 9),
+        Row(children: [
+          Expanded(child: Row(children: [const Icon(Icons.directions_car, color: yellow, size: 15), const SizedBox(width: 5), Expanded(child: Text(RoadProBus.myName.isEmpty ? 'ALFA · Sen' : '${RoadProBus.myName} · Sen', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700), overflow: TextOverflow.ellipsis))])),
+          const Row(children: [Icon(Icons.groups_2_outlined, color: yellow, size: 15), SizedBox(width: 5), Text('Konvoy', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700))]),
+        ]),
+        const SizedBox(height: 12),
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(16), border: Border.all(color: Colors.white.withValues(alpha: .07))),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [const Expanded(child: Text('Rota bilgileri', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14))), Container(padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4), decoration: BoxDecoration(color: Colors.greenAccent.withValues(alpha: .12), borderRadius: BorderRadius.circular(20)), child: Text(_routePoints.length > 1 ? 'Hazır' : 'Bekliyor', style: const TextStyle(color: Colors.greenAccent, fontSize: 10, fontWeight: FontWeight.bold)))]),
+            const SizedBox(height: 12),
+            _routeInfoRow('Mesafe', _routePoints.length > 1 ? _routeStatus.split(' • ').first : 'Hesaplanacak'),
+            const SizedBox(height: 8),
+            _routeInfoRow('Tahmini süre', _routePoints.length > 1 && _routeStatus.split(' • ').length > 1 ? _routeStatus.split(' • ')[1] : 'Hesaplanacak'),
+          ]),
+        ),
+        const SizedBox(height: 9),
+        if (_routePoints.length > 1) ...[
+          const SizedBox(height: 8),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(12), border: Border.all(color: Colors.white.withValues(alpha: .08))),
+            child: Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 4,
+              children: [
+                SizedBox(
+                  width: 210,
+                  child: Text(
+                    _instructions.isNotEmpty
+                        ? '${_instructions.length} adım · Rota sesli bildirimi'
+                        : 'Rota sesli bildirimi',
+                    style: const TextStyle(color: muted, fontSize: 11),
+                  ),
+                ),
+                Row(mainAxisSize: MainAxisSize.min, children: [
+                  Icon(_voiceInstructionsEnabled ? Icons.volume_up : Icons.volume_off, color: _voiceInstructionsEnabled ? yellow : muted, size: 20),
+                  const SizedBox(width: 6),
+                  Text(_voiceInstructionsEnabled ? 'Açık' : 'Kapalı', style: const TextStyle(color: Colors.white70, fontSize: 11)),
+                  Switch.adaptive(
+                    value: _voiceInstructionsEnabled,
+                    activeColor: yellow,
+                    onChanged: (enabled) {
+                      setState(() => _voiceInstructionsEnabled = enabled);
+                      if (enabled) {
+                        if (_instructions.isNotEmpty) _speakInstructions();
+                      } else {
+                        unawaited(_tts.stop());
+                      }
+                    },
+                  ),
+                ]),
+              ],
+            ),
+          ),
+        ],
+        const SizedBox(height: 14),
+        const Header('CANLI ARAÇLAR ARASI GPS MESAFESİ'),
+        if (vehicles.length < 2)
+          const Padding(padding: EdgeInsets.symmetric(vertical: 12), child: Text('Canlı mesafeleri görmek için en az iki sürücünün konum paylaşımı açık olmalı.', style: TextStyle(color: muted, fontSize: 12)))
+        else ..._pairwiseDistances(vehicles),
+        const SizedBox(height: 12),
+        const Header('KONVOY SÜRÜCÜLERİ'),
+        if (vehicles.isEmpty)
+          const Padding(padding: EdgeInsets.all(12), child: Text('Henüz araç konumu alınmadı. Telsize bağlanıp konum izni ver.', style: TextStyle(color: muted, fontSize: 12)))
+        else ...vehicles.map((v) => _VehicleTile(name: v.name, lat: v.lat, lng: v.lng, isMe: v.name == '${RoadProBus.myName} (Ben)', myPosition: me)),
+        const SizedBox(height: 10),
+        const Text('Harita verileri © OpenStreetMap katkıcıları. Polis/jandarma işaretleri yalnızca kamuya açık birim kayıtlarıdır; canlı denetim veya devriye konumu değildir.', style: TextStyle(color: muted, fontSize: 10, height: 1.4)),
+      ]);
+    },
+  );
+
+  Widget _neonConvoyBanner() => Align(
+        alignment: Alignment.center,
+        child: SizedBox(
+          width: MediaQuery.sizeOf(context).width * .5,
+          child: Container(
+        height: 88,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: const Color(0xFF9B4DFF).withValues(alpha: .65), width: 1.2),
+          boxShadow: [BoxShadow(color: const Color(0xFF8A2EFF).withValues(alpha: .20), blurRadius: 18, spreadRadius: 1)],
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(17),
+          child: Stack(fit: StackFit.expand, children: [
+            Image.asset('assets/images/roadpro_neon_convoy.png', fit: BoxFit.cover),
+            DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(
+              begin: Alignment.bottomLeft, end: Alignment.topRight,
+              colors: [Colors.black.withValues(alpha: .76), Colors.transparent, Colors.black.withValues(alpha: .08)],
+              stops: const [0, .48, 1],
+            ))),
+            const Positioned(left: 14, bottom: 12, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text('NEON KONVOY', style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w500, letterSpacing: 1.0, shadows: [Shadow(color: Color(0xFF9B4DFF), blurRadius: 8)])),
+              SizedBox(height: 3),
+              Text('ÜÇLÜ ROTA GÖRÜNÜMÜ', style: TextStyle(color: Color(0xFFE2C8FF), fontSize: 8, fontWeight: FontWeight.w500, letterSpacing: 1.1)),
+            ])),
+            Positioned(right: 10, top: 10, child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+              decoration: BoxDecoration(color: Colors.black.withValues(alpha: .58), borderRadius: BorderRadius.circular(20), border: Border.all(color: const Color(0xFFB65CFF).withValues(alpha: .7))),
+              child: const Row(mainAxisSize: MainAxisSize.min, children: [Icon(Icons.bolt, color: Color(0xFFD7A6FF), size: 13), SizedBox(width: 4), Text('LIVE STYLE', style: TextStyle(color: Colors.white, fontSize: 9, fontWeight: FontWeight.w900, letterSpacing: .8))]),
+            )),
+          ]),
+        ),
+          ),
+        ),
+      );
+
+  Widget _routeInfoRow(String label, String value) => Row(children: [
+    Expanded(child: Text(label, style: const TextStyle(color: muted, fontSize: 12))),
+    Text(value, style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w800)),
+  ]);
+
+  Widget _mapThemeButton(BuildContext context, {required bool night}) {
+    final selected = roadProNightMap.value == night;
+    return OutlinedButton.icon(
+      onPressed: () => setRoadProMapThemeMode(night ? 'night' : 'day'),
+      icon: Icon(night ? Icons.dark_mode : Icons.light_mode, size: 18),
+      label: Text(night ? 'GECE' : 'GÜNDÜZ'),
+      style: OutlinedButton.styleFrom(
+        foregroundColor: selected ? Colors.black : yellow,
+        backgroundColor: selected ? yellow : panel,
+        side: BorderSide(color: selected ? yellow : Colors.white24),
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 8),
+      ),
+    );
+  }
+
+  void _openFullScreenMap(List<Marker> markers, LatLng center) {
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => _FullScreenRouteMap(
+        routePoints: List<LatLng>.unmodifiable(_routePoints),
+        markers: List<Marker>.unmodifiable(markers),
+        center: center,
+        status: _routeStatus,
+        nightMap: roadProNightMap.value,
+      ),
+    ));
+  }
+
+  List<Widget> _pairwiseDistances(List<_VehiclePosition> vehicles) {
+    final rows = <Widget>[];
+    for (var i = 0; i < vehicles.length; i++) {
+      for (var j = i + 1; j < vehicles.length; j++) {
+        final a = vehicles[i];
+        final b = vehicles[j];
+        final meters = Geolocator.distanceBetween(a.lat, a.lng, b.lat, b.lng);
+        final label = meters < 1000
+            ? '${meters.round()} m'
+            : '${(meters / 1000).toStringAsFixed(1).replaceAll('.', ',')} km';
+        rows.add(Container(
+          margin: const EdgeInsets.only(bottom: 7),
+          padding: const EdgeInsets.all(11),
+          decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(11)),
+          child: Row(children: [
+            const Icon(Icons.directions_car, color: yellow, size: 18),
+            const SizedBox(width: 8),
+            Expanded(child: Text('${i + 1}. Sürücü (${a.name}) ↔ ${j + 1}. Sürücü (${b.name})', style: const TextStyle(fontSize: 12))),
+            Text(label, style: const TextStyle(color: yellow, fontWeight: FontWeight.w900)),
+          ]),
+        ));
+      }
+    }
+    return rows;
+  }
+}
+
+class _FullScreenRouteMap extends StatefulWidget {
+  final List<LatLng> routePoints;
+  final List<Marker> markers;
+  final LatLng center;
+  final String status;
+  final bool nightMap;
+
+  const _FullScreenRouteMap({
+    required this.routePoints,
+    required this.markers,
+    required this.center,
+    required this.status,
+    required this.nightMap,
+  });
+
+  @override
+  State<_FullScreenRouteMap> createState() => _FullScreenRouteMapState();
+}
+
+class _FullScreenRouteMapState extends State<_FullScreenRouteMap> {
+  final MapController _controller = MapController();
+  bool _nightMap = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _nightMap = widget.nightMap;
+    roadProNightMap.addListener(_syncMapTheme);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _fitContent();
+    });
+  }
+
+  void _fitContent() {
+    final fitPoints = widget.routePoints.length > 1
+        ? widget.routePoints
+        : widget.markers.map((marker) => marker.point).toList();
+    if (fitPoints.isEmpty) return;
+    if (fitPoints.length == 1) {
+      _controller.move(fitPoints.first, 16);
+      return;
+    }
+    _controller.fitCamera(CameraFit.bounds(
+      bounds: LatLngBounds.fromPoints(fitPoints),
+      padding: const EdgeInsets.all(64),
+      maxZoom: 16.5,
+    ));
+  }
+
+  void _syncMapTheme() {
+    if (mounted) setState(() => _nightMap = roadProNightMap.value);
+  }
+
+  Widget _buildFullScreenMapTiles(bool night) {
+    final tiles = TileLayer(
+      key: ValueKey('fullscreen-tiles-$night'),
+      urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+      userAgentPackageName: 'com.roadpro.app',
+      maxZoom: 19,
+    );
+    if (!night) return tiles;
+    return ColorFiltered(
+      colorFilter: const ColorFilter.matrix(<double>[
+        .34, 0, 0, 0, 0,
+        0, .38, 0, 0, 0,
+        0, 0, .52, 0, 10,
+        0, 0, 0, 1, 0,
+      ]),
+      child: tiles,
+    );
+  }
+
+  @override
+  void dispose() {
+    roadProNightMap.removeListener(_syncMapTheme);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    backgroundColor: bg,
+    appBar: AppBar(
+      backgroundColor: bg,
+      title: const Text('ROTA · TAM EKRAN', style: TextStyle(fontWeight: FontWeight.w900, letterSpacing: 1)),
+      actions: [
+        IconButton(
+          tooltip: _nightMap ? 'Gündüz haritası' : 'Gece haritası',
+          onPressed: () => setRoadProMapThemeMode(_nightMap ? 'day' : 'night'),
+          icon: Icon(_nightMap ? Icons.light_mode : Icons.dark_mode, color: yellow),
+        ),
+        IconButton(
+          tooltip: 'Rotayı ekrana sığdır',
+          onPressed: _fitContent,
+          icon: const Icon(Icons.fit_screen, color: yellow),
+        ),
+      ],
+    ),
+    body: Stack(children: [
+      FlutterMap(
+        mapController: _controller,
+        options: MapOptions(initialCenter: widget.center, initialZoom: 14, maxZoom: 19),
+        children: [
+          _buildFullScreenMapTiles(_nightMap),
+          PolylineLayer(polylines: [
+            Polyline(points: widget.routePoints, color: const Color(0xFF2196F3).withValues(alpha: .22), strokeWidth: 22),
+            Polyline(points: widget.routePoints, color: const Color(0xFF164BA3).withValues(alpha: .48), strokeWidth: 14),
+            Polyline(points: widget.routePoints, color: const Color(0xFF2585FF), strokeWidth: 5.5),
+          ]),
+          MarkerLayer(markers: widget.markers),
+        ],
+      ),
+      Positioned(
+        left: 12,
+        right: 12,
+        bottom: 16,
+        child: SafeArea(
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            decoration: BoxDecoration(color: const Color(0xEE171717), borderRadius: BorderRadius.circular(14), border: Border.all(color: yellow.withValues(alpha: .35))),
+            child: Row(children: [
+              const Icon(Icons.route, color: yellow),
+              const SizedBox(width: 10),
+              Expanded(child: Text(widget.status, style: const TextStyle(color: Colors.white, fontSize: 12), maxLines: 2, overflow: TextOverflow.ellipsis)),
+              const SizedBox(width: 8),
+              IconButton(
+                tooltip: 'Haritayı küçült',
+                onPressed: () => Navigator.of(context).pop(),
+                icon: const Icon(Icons.fullscreen_exit, color: yellow, size: 28),
+              ),
+            ]),
+          ),
+        ),
+      ),
+    ]),
+  );
+}
+
+class _VehiclePosition {
+  final String name;
+  final double lat;
+  final double lng;
+  const _VehiclePosition(this.name, this.lat, this.lng);
+}
+
+class _DriverMapMarker extends StatelessWidget {
+  final int number;
+  final String name;
+  final Color color;
+  final String vehicleType;
+  const _DriverMapMarker({required this.number, required this.name, required this.color, this.vehicleType = 'car'});
+  @override
+  Widget build(BuildContext context) {
+    return Column(mainAxisSize: MainAxisSize.min, children: [
+      Container(padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+        decoration: BoxDecoration(color: const Color(0xEE111111), borderRadius: BorderRadius.circular(7), border: Border.all(color: color, width: 1.2)),
+        child: Text('SÜRÜCÜ $number · $name', maxLines: 1, overflow: TextOverflow.ellipsis,
+          style: TextStyle(color: color, fontSize: 9, fontWeight: FontWeight.w900))),
+      Container(width: 34, height: 34, decoration: BoxDecoration(shape: BoxShape.circle, color: color.withValues(alpha: .20), border: Border.all(color: color, width: 2), boxShadow: [BoxShadow(color: color.withValues(alpha: .35), blurRadius: 10)]),
+        alignment: Alignment.center, child: Icon(vehicleType == 'motorcycle' ? Icons.two_wheeler : Icons.directions_car_filled, color: color, size: 20)),
+      Icon(Icons.navigation, color: color, size: 16),
+    ]);
+  }
+}
+
+class _MapPin extends StatelessWidget {
+  final String label; final Color color;
+  const _MapPin({required this.label, required this.color});
+  @override Widget build(BuildContext context) => Column(children: [
+    Container(padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3), decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(7), border: Border.all(color: color)), child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: color, fontSize: 10, fontWeight: FontWeight.bold))),
+    Icon(Icons.location_on, color: color, size: 27),
+  ]);
+}
+
+class _VehicleTile extends StatelessWidget {
+  final String name; final double lat; final double lng; final bool isMe; final Position? myPosition;
+  const _VehicleTile({required this.name, required this.lat, required this.lng, this.isMe = false, required this.myPosition});
+  @override Widget build(BuildContext context) {
+    final distance = myPosition == null ? null : Geolocator.distanceBetween(myPosition!.latitude, myPosition!.longitude, lat, lng);
+    return Container(margin: const EdgeInsets.only(top: 7), padding: const EdgeInsets.all(11), decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(12)), child: Row(children: [
+      Icon(Icons.directions_car, color: isMe ? yellow : Colors.lightBlueAccent), const SizedBox(width: 9), Expanded(child: Text(name, style: const TextStyle(fontWeight: FontWeight.bold))),
+      Text(distance == null ? 'Konum alındı' : (distance < 1000 ? '${distance.round()} m' : '${(distance / 1000).toStringAsFixed(1)} km'), style: const TextStyle(color: yellow, fontWeight: FontWeight.bold)),
+    ]));
+  }
+}
+
+class FriendsScreen extends StatelessWidget {
+  final VoidCallback onOpenRadio;
+  const FriendsScreen({super.key, required this.onOpenRadio});
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<Map<String, RoadProPeer>>(
+    valueListenable: RoadProBus.peers,
+    builder: (context, peers, _) {
+      final groupCode = RoadProBus.selectedGroupCode.value;
+      final connected = RoadProBus.room != null;
+      final drivers = peers.values.toList();
+      return ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          Row(children: [
+            const Expanded(child: Header('SÜRÜCÜLERİM')),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              decoration: BoxDecoration(color: Colors.green.withValues(alpha: .14), borderRadius: BorderRadius.circular(20)),
+              child: Text(connected ? 'Bağlı' : 'Bağlı değil', style: TextStyle(color: connected ? Colors.greenAccent : muted, fontSize: 11, fontWeight: FontWeight.bold)),
+            ),
+          ]),
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(gradient: const LinearGradient(colors: [Color(0xFF242424), Color(0xFF171717)], begin: Alignment.topLeft, end: Alignment.bottomRight), borderRadius: BorderRadius.circular(18), border: Border.all(color: yellow.withValues(alpha: .22)), boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: .22), blurRadius: 14, offset: const Offset(0, 6))]),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                const Expanded(child: Text('Konvoya Sürücü Ekle', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16))),
+                const Icon(Icons.person_add_alt_1, color: yellow),
+              ]),
+              const SizedBox(height: 6),
+              const Text('Davet kodunu diğer sürücüyle paylaş. Sürücü aynı kodla gruba katılıp kendi adıyla telsize bağlanabilir.', style: TextStyle(color: muted, fontSize: 12, height: 1.35)),
+              const SizedBox(height: 12),
+              SizedBox(width: double.infinity, child: FilledButton.icon(
+                onPressed: () async {
+                  await Clipboard.setData(ClipboardData(text: groupCode));
+                  if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Konvoy davet kodu kopyalandı. Diğer sürücüyle paylaşabilirsin.')));
+                },
+                style: FilledButton.styleFrom(backgroundColor: yellow, foregroundColor: Colors.black, padding: const EdgeInsets.symmetric(vertical: 14)),
+                icon: const Icon(Icons.person_add_alt_1),
+                label: const Text('+  SÜRÜCÜ EKLE', style: TextStyle(fontWeight: FontWeight.w900, letterSpacing: .4)),
+              )),
+              const SizedBox(height: 8),
+              const Text('Davet kodunu Ayarlar bölümünden görüntüleyebilir ve yönetebilirsin.', style: TextStyle(color: muted, fontSize: 10)),
+            ]),
+          ),
+          const SizedBox(height: 18),
+          Row(children: [
+            const Expanded(child: Text('Konvoy üyeleri', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14))),
+            Text('${drivers.length + (RoadProBus.myName.isNotEmpty ? 1 : 0)} sürücü', style: const TextStyle(color: yellow, fontSize: 11)),
+          ]),
+          const SizedBox(height: 8),
+          if (RoadProBus.myName.isNotEmpty)
+            _driverCard(context, RoadProBus.myName, '${RoadProBus.myName} · Bu cihaz', true, vehicleType: RoadProBus.vehicleType),
+          ...RoadProBus.peers.value.entries.map((entry) => _driverCard(
+                context,
+                entry.value.name,
+                'Konvoy üyesi · Canlı konum alınıyor',
+                true,
+                identity: entry.key, vehicleType: entry.value.vehicleType,
+              )),
+          if (drivers.isEmpty && RoadProBus.myName.isEmpty)
+            const EmptyPanel(Icons.directions_car_filled, 'Henüz sürücü görünmüyor', 'Diğer sürücüler aynı grup koduyla bağlandığında burada listelenecek.'),
+          const SizedBox(height: 10),
+          const Text('Not: Bu test sürümünde davet kodu oda kodudur. Gerçek yönetici onayı ve tek kullanımlık davet için sunucu tarafı üyelik sistemi gerekir.', style: TextStyle(color: muted, fontSize: 11, height: 1.35)),
+          const SizedBox(height: 18),
+          GroupsScreen(onOpenRadio: onOpenRadio),
+        ],
+      );
+    },
+  );
+
+  Future<void> _showDriverActions(BuildContext context, String identity, String name) async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: panel,
+        title: Text(name, style: const TextStyle(fontWeight: FontWeight.w900)),
+        content: const Text('Bu sürücünün telefonuna dikkat çekme çağrısı gönderilsin mi? Sesli görüşme başlatılmaz.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('VAZGEÇ')),
+          FilledButton.icon(
+            onPressed: RoadProBus.room?.localParticipant == null ? null : () async {
+              try {
+                await RoadProBus.room!.localParticipant!.publishData(
+                  utf8.encode(jsonEncode({
+                    'target': identity,
+                    'caller': RoadProBus.myName.isEmpty ? 'Bir konvoy sürücüsü' : RoadProBus.myName,
+                    'sentAt': DateTime.now().toIso8601String(),
+                  })),
+                  reliable: true,
+                  topic: 'roadpro-call',
+                );
+                if (dialogContext.mounted) Navigator.pop(dialogContext);
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$name çağrılıyor.')));
+                }
+              } catch (e) {
+                if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Çağrı gönderilemedi: $e')));
+              }
+            },
+            style: FilledButton.styleFrom(backgroundColor: yellow, foregroundColor: Colors.black),
+            icon: const Icon(Icons.notifications_active),
+            label: const Text('ÇAĞIR'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _driverCard(BuildContext context, String name, String subtitle, bool online, {String? identity, String vehicleType = 'car'}) =>
+      InkWell(
+        onTap: identity == null ? null : () => _showDriverActions(context, identity, name),
+        borderRadius: BorderRadius.circular(14),
+        child: Container(
+          margin: const EdgeInsets.only(bottom: 8),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            gradient: const LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [Color(0xFF20202A), Color(0xFF121218)]),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: identity == null ? const Color(0xFFFFD400).withValues(alpha: .38) : const Color(0xFF42BFFF).withValues(alpha: .30)),
+            boxShadow: [BoxShadow(color: (identity == null ? const Color(0xFFFFD400) : const Color(0xFF42BFFF)).withValues(alpha: .08), blurRadius: 12, spreadRadius: 1)],
+          ),
+          child: Row(children: [
+            Container(
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(color: yellow.withValues(alpha: .12), borderRadius: BorderRadius.circular(12), border: Border.all(color: yellow.withValues(alpha: .35)), boxShadow: [BoxShadow(color: yellow.withValues(alpha: .12), blurRadius: 10)]),
+              child: Icon(vehicleType == 'motorcycle' ? Icons.two_wheeler : Icons.directions_car_filled, color: yellow, size: 21),
+            ),
+            const SizedBox(width: 10),
+            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(name, style: const TextStyle(fontWeight: FontWeight.w800)),
+              const SizedBox(height: 3),
+              Text(subtitle, style: const TextStyle(color: muted, fontSize: 10)),
+            ])),
+            if (identity != null) ...[
+              const Icon(Icons.chevron_right, color: yellow),
+            ] else
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(color: (online ? Colors.greenAccent : muted).withValues(alpha: .12), borderRadius: BorderRadius.circular(15)),
+                child: Text(online ? 'Çevrimiçi' : 'Çevrimdışı', style: TextStyle(color: online ? Colors.greenAccent : muted, fontSize: 10, fontWeight: FontWeight.bold)),
+              ),
+          ]),
+        ),
+      );
+}
+
+class GroupsScreen extends StatefulWidget {
+  final VoidCallback onOpenRadio;
+  const GroupsScreen({super.key, required this.onOpenRadio});
+
+  @override
+  State<GroupsScreen> createState() => _GroupsScreenState();
+}
+
+class _GroupsScreenState extends State<GroupsScreen> {
+  final TextEditingController _groupNameController = TextEditingController();
+  final TextEditingController _joinCodeController = TextEditingController();
+
+  @override
+  void dispose() {
+    _groupNameController.dispose();
+    _joinCodeController.dispose();
+    super.dispose();
+  }
+
+  String _newCode() => (10000 + Random.secure().nextInt(90000)).toString();
+
+  Future<void> _createGroup() async {
+    _groupNameController.clear();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: panel,
+        title: const Text('Sürüş grubu oluştur'),
+        content: TextField(
+          controller: _groupNameController,
+          autofocus: true,
+          textCapitalization: TextCapitalization.words,
+          decoration: const InputDecoration(
+            labelText: 'Grup adı',
+            hintText: 'Örn. Hafta Sonu Konvoyu',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('VAZGEÇ')),
+          FilledButton(onPressed: () => Navigator.pop(dialogContext, _groupNameController.text.trim()), child: const Text('OLUŞTUR')),
+        ],
+      ),
+    );
+    if (name == null || name.trim().isEmpty) return;
+    final group = RoadProGroup(name.trim(), _newCode());
+    RoadProBus.groups.value = [...RoadProBus.groups.value, group];
+    RoadProBus.selectedGroupCode.value = group.code;
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('${group.name} oluşturuldu. Grup kodu: ${group.code}')),
+      );
+    }
+  }
+
+  Future<void> _joinGroup() async {
+    _joinCodeController.clear();
+    final code = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: panel,
+        title: const Text('Sürüş grubuna katıl'),
+        content: TextField(
+          controller: _joinCodeController,
+          autofocus: true,
+          keyboardType: TextInputType.number,
+          maxLength: 8,
+          decoration: const InputDecoration(labelText: 'Grup kodu', border: OutlineInputBorder()),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('VAZGEÇ')),
+          FilledButton(onPressed: () => Navigator.pop(dialogContext, _joinCodeController.text.trim()), child: const Text('KATIL')),
+        ],
+      ),
+    );
+    if (code == null || code.trim().isEmpty) return;
+    final cleanCode = code.replaceAll(RegExp(r'[^a-zA-Z0-9-]'), '').toLowerCase();
+    RoadProBus.selectedGroupCode.value = cleanCode;
+    final exists = RoadProBus.groups.value.any((g) => g.code.toLowerCase() == cleanCode);
+    if (!exists) {
+      RoadProBus.groups.value = [...RoadProBus.groups.value, RoadProGroup('Katıldığım grup', cleanCode)];
+    } else {
+      RoadProBus.groups.value = [...RoadProBus.groups.value];
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Grup kodu seçildi. Telsize bağlanarak gruba katılabilirsin.')));
+    }
+  }
+
+  void _connectToGroup(RoadProGroup group) {
+    RoadProBus.selectedGroupCode.value = group.code;
+    RoadProBus.groups.value = [...RoadProBus.groups.value];
+    widget.onOpenRadio();
+    RoadProBus.connectGroupRequest.value++;
+  }
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<List<RoadProGroup>>(
+    valueListenable: RoadProBus.groups,
+    builder: (context, groups, _) => ListView(
+      shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      children: [
+        const Header('SÜRÜŞ GRUPLARIM'),
+        const SizedBox(height: 8),
+        const Text('Bir sürüş grubu oluştur, kodunu diğer sürücülerle paylaş ve aynı kodla telsiz odasına bağlanın.', style: TextStyle(color: muted, height: 1.4)),
+        const SizedBox(height: 16),
+        SizedBox(
+          width: double.infinity,
+          child: FilledButton.icon(
+            style: FilledButton.styleFrom(backgroundColor: yellow, foregroundColor: Colors.black, padding: const EdgeInsets.all(15)),
+            onPressed: _createGroup,
+            icon: const Icon(Icons.add_road),
+            label: const Text('YENİ SÜRÜŞ GRUBU OLUŞTUR', style: TextStyle(fontWeight: FontWeight.w900)),
+          ),
+        ),
+        const SizedBox(height: 9),
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            onPressed: _joinGroup,
+            icon: const Icon(Icons.login),
+            label: const Text('GRUP KODUYLA KATIL'),
+            style: OutlinedButton.styleFrom(foregroundColor: yellow, padding: const EdgeInsets.all(14)),
+          ),
+        ),
+        const SizedBox(height: 18),
+        if (groups.isEmpty)
+          const EmptyPanel(Icons.groups_2_outlined, 'Henüz sürüş grubu yok', 'Yeni grup oluşturabilir veya başka bir sürücünün grup koduyla katılabilirsin.'),
+        ...groups.map((group) {
+          final selected = RoadProBus.selectedGroupCode.value == group.code;
+          return Container(
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.all(15),
+            decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(15), border: Border.all(color: selected ? yellow : Colors.white12)),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                const Icon(Icons.groups_rounded, color: yellow, size: 27),
+                const SizedBox(width: 10),
+                Expanded(child: Text(group.name, style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16))),
+                if (selected) const Chip(label: Text('SEÇİLİ'), visualDensity: VisualDensity.compact, labelStyle: TextStyle(color: yellow, fontSize: 10)),
+              ]),
+              const SizedBox(height: 12),
+              Row(children: [
+                const Text('GRUP KODU  ', style: TextStyle(color: muted, fontSize: 11)),
+                SelectableText(group.code, style: const TextStyle(color: yellow, fontWeight: FontWeight.w900, letterSpacing: 2, fontSize: 18)),
+                const Spacer(),
+                IconButton(tooltip: 'Kodu kopyala', onPressed: () async { await Clipboard.setData(ClipboardData(text: group.code)); if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Grup kodu kopyalandı.'))); }, icon: const Icon(Icons.copy, color: yellow)),
+              ]),
+              const SizedBox(height: 5),
+              SizedBox(width: double.infinity, child: FilledButton.icon(
+                onPressed: () => _connectToGroup(group),
+                style: FilledButton.styleFrom(backgroundColor: selected ? yellow : const Color(0xFF303030), foregroundColor: selected ? Colors.black : Colors.white),
+                icon: const Icon(Icons.radio),
+                label: const Text('BU GRUBUN TELSİZİNE BAĞLAN'),
+              )),
+            ]),
+          );
+        }),
+        const SizedBox(height: 8),
+        const ExpansionTile(
+          leading: Icon(Icons.info_outline, color: yellow),
+          title: Text('Grup sistemi hakkında'),
+          childrenPadding: EdgeInsets.fromLTRB(16, 0, 16, 14),
+          children: [Text('Bu test sürümünde grup kodu LiveKit oda adını belirler. Grup üyeliği sunucu tarafında doğrulanmaz; kodu bilen kişiler bağlanabilir. Yönetici onayı, tek kullanımlık davet ve kalıcı grup yönetimi için güvenli bir backend henüz gereklidir. Oluşturulan grup listesi şu an uygulama açıkken cihaz belleğinde tutulur.', style: TextStyle(color: muted, height: 1.4))],
+        ),
+      ],
+    ),
+  );
+}
+
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({super.key});
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  bool notifications = true;
+  late final TextEditingController _channelController = TextEditingController(text: RoadProBus.selectedGroupCode.value);
+
+  @override
+  void dispose() {
+    _channelController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ListView(
+    padding: const EdgeInsets.all(18),
+    children: [
+      const Header('GÖRÜNÜM'),
+      const SizedBox(height: 8),
+      const Text('Gece görünümü otomatik olarak 19:00–07:00 arasında açılır. İstersen elle de seçebilirsin.', style: TextStyle(color: muted, fontSize: 11, height: 1.4)),
+      const SizedBox(height: 8),
+      ValueListenableBuilder<String>(
+        valueListenable: roadProMapThemeMode,
+        builder: (context, mode, _) => Wrap(spacing: 8, runSpacing: 8, children: [
+          ChoiceChip(
+            selected: mode == 'auto',
+            avatar: const Icon(Icons.schedule, size: 17),
+            label: const Text('OTOMATİK'),
+            onSelected: (_) => setRoadProMapThemeMode('auto'),
+            selectedColor: yellow,
+            labelStyle: TextStyle(color: mode == 'auto' ? Colors.black : yellow, fontWeight: FontWeight.w700),
+          ),
+          ChoiceChip(
+            selected: mode == 'night',
+            avatar: const Icon(Icons.dark_mode, size: 17),
+            label: const Text('GECE'),
+            onSelected: (_) => setRoadProMapThemeMode('night'),
+            selectedColor: yellow,
+            labelStyle: TextStyle(color: mode == 'night' ? Colors.black : yellow, fontWeight: FontWeight.w700),
+          ),
+          ChoiceChip(
+            selected: mode == 'day',
+            avatar: const Icon(Icons.light_mode, size: 17),
+            label: const Text('GÜNDÜZ'),
+            onSelected: (_) => setRoadProMapThemeMode('day'),
+            selectedColor: yellow,
+            labelStyle: TextStyle(color: mode == 'day' ? Colors.black : yellow, fontWeight: FontWeight.w700),
+          ),
+        ]),
+      ),
+      const Divider(color: Colors.white12, height: 28),
+      const Header('TELSİZ KANAL AYARLARI'),
+      const SizedBox(height: 7),
+      TextField(
+        controller: _channelController,
+        keyboardType: TextInputType.number,
+        style: const TextStyle(color: Colors.white, letterSpacing: 2),
+        decoration: const InputDecoration(
+          labelText: 'Genel telsiz frekansı / kanal kodu',
+          hintText: 'Örn. 58321',
+          border: OutlineInputBorder(),
+          prefixIcon: Icon(Icons.groups_outlined),
+        ),
+        onChanged: (value) {
+          final code = value.trim();
+          if (code.isNotEmpty) RoadProBus.selectedGroupCode.value = code;
+        },
+        onSubmitted: (value) async {
+          final code = value.trim();
+          if (code.isNotEmpty) {
+            RoadProBus.selectedGroupCode.value = code;
+            await RoadProBus.preferences?.setString('roadpro_selected_group_code', code);
+            if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Telsiz kanal kodu kaydedildi.')));
+          }
+        },
+      ),
+      const SizedBox(height: 5),
+      const Text('Kanal kodu yalnızca Ayarlar bölümünde görünür. Aynı kodu kullanan sürücüler aynı konvoy odasına bağlanır.', style: TextStyle(color: muted, fontSize: 11)),
+      const Divider(color: Colors.white12, height: 28),
+      const Header('GİZLİLİK VE GÜVENLİK'),
+      Container(
+        margin: const EdgeInsets.only(top: 8, bottom: 8),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(14), border: Border.all(color: Colors.white10)),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Row(children: [Icon(Icons.verified_user_outlined, color: yellow), SizedBox(width: 8), Text('GİZLİLİK KONTROLLERİ', style: TextStyle(fontWeight: FontWeight.w800))]),
+          const SizedBox(height: 6),
+          const Text('Uygulama ses veya rota kaydı arşivlemez. Konum paylaşımını aşağıdan kapatabilirsin. Sistem izinlerini telefon ayarlarından yönetebilirsin.', style: TextStyle(color: muted, fontSize: 11, height: 1.35)),
+          const SizedBox(height: 8),
+          Align(alignment: Alignment.centerRight, child: OutlinedButton.icon(
+            onPressed: () async { await Geolocator.openAppSettings(); },
+            icon: const Icon(Icons.settings, size: 17),
+            label: const Text('TELEFON İZİNLERİNİ YÖNET'),
+            style: OutlinedButton.styleFrom(foregroundColor: yellow, visualDensity: VisualDensity.compact),
+          )),
+        ]),
+      ),
+      ExpansionTile(
+        leading: const Icon(Icons.no_photography_outlined, color: yellow),
+        title: const Text('Ses ve rota kaydı'),
+        subtitle: const Text('ROAD PRO içinde kayıt arşivi yok'),
+        childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+        children: const [Text('Uygulama telsiz sesini veya yolculuk rotasını dosya olarak kaydetmez. Hedef arama ve rota hesaplama için kullanılan harici servislerin kendi sunucu kayıt politikaları ROAD PRO tarafından kontrol edilemez.', style: TextStyle(color: muted, height: 1.4))],
+      ),
+      ExpansionTile(
+        leading: const Icon(Icons.lock_outline, color: yellow),
+        title: const Text('Uçtan uca şifreleme'),
+        subtitle: const Text('Kapalı · güvenli sunucu kurulumu bekleniyor'),
+        childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+        children: const [Text('Şu an LiveKit aktarım şifrelemesi kullanılır. Grup üyeliğine bağlı uçtan uca anahtar dağıtımı bu test sürümünde uygulanmamıştır.', style: TextStyle(color: muted, height: 1.4))],
+      ),
+      ExpansionTile(
+        leading: const Icon(Icons.admin_panel_settings_outlined, color: yellow),
+        title: const Text('Grup yöneticisi onayı'),
+        subtitle: const Text('Kapalı · sunucu yetkilendirmesi gerekli'),
+        childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+        children: const [Text('Bu sürümde grup kodunu bilen kullanıcı odaya katılabilir. Yönetici onayı ve tek kullanımlık süreli güvenlik kodu sonraki güvenli backend aşamasında uygulanacak.', style: TextStyle(color: muted, height: 1.4))],
+      ),
+      const SizedBox(height: 18),
+      const Header('CANLI KONUM VE UYGULAMA'),
+      ValueListenableBuilder<bool>(
+        valueListenable: RoadProBus.locationSharing,
+        builder: (context, enabled, _) => SwitchListTile(
+          value: enabled,
+          activeThumbColor: yellow,
+          onChanged: (value) => RoadProBus.locationSharing.value = value,
+          secondary: const Icon(Icons.my_location, color: yellow),
+          title: const Text('Canlı konum paylaşımı'),
+          subtitle: Text(enabled ? 'Açık · Aynı telsiz grubuna bağlandığında konum gönderilir' : 'Kapalı · Konumun diğer sürücülerle paylaşılmaz', style: const TextStyle(color: muted, fontSize: 11)),
+        ),
+      ),
+      ValueListenableBuilder<Room?>(
+        valueListenable: _roomConnectionNotifier,
+        builder: (context, room, _) => ListTile(
+          leading: Icon(room == null ? Icons.wifi_off : Icons.wifi, color: room == null ? muted : Colors.greenAccent),
+          title: const Text('Canlı konum bağlantı durumu'),
+          subtitle: Text(room == null ? 'Bağlı değil · Önce Telsiz sekmesinden sürüş grubu kodunla bağlan.' : 'Bağlı · Grup üyeleriyle canlı konum paylaşımı yapılabilir.', style: const TextStyle(color: muted, fontSize: 11)),
+          trailing: Text(room == null ? 'BEKLİYOR' : 'BAĞLI', style: TextStyle(color: room == null ? muted : Colors.greenAccent, fontSize: 10, fontWeight: FontWeight.bold)),
+        ),
+      ),
+      SwitchListTile(
+        value: notifications,
+        activeThumbColor: yellow,
+        onChanged: (value) => setState(() => notifications = value),
+        secondary: const Icon(Icons.notifications_outlined, color: yellow),
+        title: const Text('Bildirim tercihi'),
+        subtitle: const Text('Arayüz tercihi · Anlık bildirim servisi henüz eklenmedi', style: TextStyle(color: muted, fontSize: 11)),
+      ),
+      const Divider(color: Colors.white12, height: 30),
+      const ListTile(
+        leading: Icon(Icons.info_outline, color: yellow),
+        title: Text('ROAD PRO'),
+        subtitle: Text('Sürüm 0.5.10 • Harita bağlantısı ve güvenlik kontrolleri', style: TextStyle(color: muted)),
+      ),
+    ],
+  );
+}
+
+final ValueNotifier<Room?> _roomConnectionNotifier = ValueNotifier<Room?>(RoadProBus.room);
+
+class Header extends StatelessWidget {
+  final String text;
+  const Header(this.text, {super.key});
+
+  @override
+  Widget build(BuildContext context) => Text(
+        text,
+        style: const TextStyle(
+          color: yellow,
+          fontWeight: FontWeight.w900,
+          letterSpacing: 1.1,
+          fontSize: 12,
+        ),
+      );
+}
+
+class _CompactStatusCard extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String value;
+  final Color color;
+  const _CompactStatusCard({required this.icon, required this.title, required this.value, required this.color});
+
+  @override
+  Widget build(BuildContext context) => Container(
+    constraints: const BoxConstraints(minHeight: 76),
+    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 9),
+    decoration: BoxDecoration(color: panel, borderRadius: BorderRadius.circular(11), border: Border.all(color: Colors.white10)),
+    child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+      Icon(icon, color: color, size: 19),
+      const SizedBox(height: 4),
+      Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center, style: const TextStyle(color: muted, fontSize: 8, fontWeight: FontWeight.w800)),
+      const SizedBox(height: 2),
+      Text(value, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center, style: TextStyle(color: color, fontSize: 10, fontWeight: FontWeight.w900)),
+    ]),
+  );
+}
+
+class InfoTile extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final String status;
+
+  const InfoTile(this.icon, this.title, this.subtitle, this.status,
+      {super.key});
+
+  @override
+  Widget build(BuildContext context) => Container(
+        margin: const EdgeInsets.only(bottom: 9),
+        padding: const EdgeInsets.all(13),
+        decoration: BoxDecoration(
+          color: panel,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: Colors.white10),
+        ),
+        child: Row(children: [
+          Icon(icon, color: yellow, size: 23),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 13,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  subtitle,
+                  style: const TextStyle(color: muted, fontSize: 11),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 7),
+          Text(
+            status,
+            style: const TextStyle(color: yellow, fontSize: 10),
+          ),
+        ]),
+      );
+}
+
+class EmptyPanel extends StatelessWidget {
+  final IconData icon;
+  final String title;
+  final String detail;
+
+  const EmptyPanel(this.icon, this.title, this.detail, {super.key});
+
+  @override
+  Widget build(BuildContext context) => Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(25),
+        decoration: BoxDecoration(
+          color: panel,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: Colors.white10),
+        ),
+        child: Column(children: [
+          Icon(icon, color: yellow, size: 48),
+          const SizedBox(height: 12),
+          Text(
+            title,
+            style: const TextStyle(
+              fontWeight: FontWeight.w800,
+              fontSize: 15,
+            ),
+          ),
+          const SizedBox(height: 7),
+          Text(
+            detail,
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: muted, height: 1.4),
+          ),
+        ]),
+      );
+}
+
+void info(BuildContext context, String title, String message) =>
+    showDialog<void>(
+      context: context,
+      builder: (_) => AlertDialog(
+        backgroundColor: panel,
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text(
+              'TAMAM',
+              style: TextStyle(color: yellow),
+            ),
+          ),
+        ],
+      ),
+    );
