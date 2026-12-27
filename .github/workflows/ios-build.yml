@@ -27,7 +27,7 @@ jobs:
       - name: Fetch dependencies
         run: flutter pub get
       - run: flutter analyze
-      - run: flutter test test/drive_route_test.dart test/hold_to_talk_test.dart
+      - run: flutter test test/drive_route_test.dart test/hold_to_talk_test.dart test/convoy_monitor_test.dart
       - name: Compile iPhone app without signing
         run: flutter build ios --release --no-codesign
       - name: Package unsigned IPA for personal device signing

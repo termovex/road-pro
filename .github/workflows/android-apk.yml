@@ -28,6 +28,11 @@ jobs:
               'test/widget_test.dart',
               'test/drive_route_test.dart',
               'test/hold_to_talk_test.dart',
+              'lib/convoy_monitor.dart',
+              'lib/offline_maps.dart',
+              'lib/secure_convoy.dart',
+              'lib/roadpro_location.dart',
+              'test/convoy_monitor_test.dart',
               'assets/sounds/roadpro_ring.wav',
               'assets/images/roadpro_radio.png',
               'assets/images/roadpro_neon_convoy.png',
@@ -84,6 +89,16 @@ jobs:
           '''
           if 'android.permission.RECORD_AUDIO' not in s:
               s = s.replace(marker, permissions + '\n    ' + marker, 1)
+          # Add individually even when an existing manifest already has microphone access.
+          for permission in (
+              'android.permission.INTERNET', 'android.permission.RECORD_AUDIO',
+              'android.permission.ACCESS_FINE_LOCATION', 'android.permission.ACCESS_COARSE_LOCATION',
+              'android.permission.FOREGROUND_SERVICE', 'android.permission.FOREGROUND_SERVICE_LOCATION',
+              'android.permission.WAKE_LOCK', 'android.permission.POST_NOTIFICATIONS',
+              'android.permission.BLUETOOTH_CONNECT', 'android.permission.MODIFY_AUDIO_SETTINGS',
+          ):
+              if permission not in s:
+                  s = s.replace(marker, f'<uses-permission android:name="{permission}" />\n    ' + marker, 1)
           s = s.replace('android:label="road_pro"', 'android:label="ROAD PRO"')
           # Fabrika ayarlarına dönüşten sonra Android yedeklemesinden eski veriler geri gelmesin.
           import re
@@ -102,8 +117,9 @@ jobs:
           p.write_text(s)
           PY
       - run: flutter pub get
+      - run: cd server && python3 -m unittest -v
       - run: flutter analyze
-      - run: flutter test test/drive_route_test.dart test/hold_to_talk_test.dart
+      - run: flutter test test/drive_route_test.dart test/hold_to_talk_test.dart test/convoy_monitor_test.dart
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
